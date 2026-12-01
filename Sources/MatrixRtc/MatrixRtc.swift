@@ -2571,6 +2571,10 @@ public protocol MediaSessionProtocol: AnyObject, Sendable {
     /**
      * End the media session while staying joined. Not needed after leaving.
      *
+     * Returns within [`DISCONNECT_BUDGET`] whatever the SFU or libwebrtc do,
+     * so a hang-up never waits on it (034 R8); a close still running then
+     * finishes in the background.
+     *
      * (Named `disconnect` rather than `close`: uniffi already gives every
      * Kotlin object an `AutoCloseable.close()` for handle disposal, and a
      * suspend `close()` collides with it.)
@@ -2680,6 +2684,14 @@ public protocol MediaSessionProtocol: AnyObject, Sendable {
     func receiveStatsFor(streams: [FfiStreamRef]) async  -> [FfiStreamStats]
     
     /**
+     * Whether other members' video is received: the last
+     * [`MediaSession::set_receive_video`] on this session, `true` until the
+     * first (a new session starts receiving). No event announces a change:
+     * only the app changes it.
+     */
+    func receivesVideo()  -> Bool
+    
+    /**
      * The tile roster as it stands now.
      */
     func roster()  -> FfiTileRoster
@@ -2687,6 +2699,10 @@ public protocol MediaSessionProtocol: AnyObject, Sendable {
     /**
      * Set the subscription constraints for one stream of one participant.
      * Debounced and re-applied automatically when the stream (re)appears.
+     *
+     * A video stream with no constraints is paused: a new remote camera or
+     * screen share does not play until the app constrains it. Constraints
+     * can be set before the stream exists, and apply when it appears.
      */
     func setConstraints(memberId: String, kind: FfiStreamKind, constraints: FfiMediaConstraints) 
     
@@ -2708,6 +2724,12 @@ public protocol MediaSessionProtocol: AnyObject, Sendable {
      * render its own state from the same source it renders everyone else's
      * instead of keeping a parallel copy.
      *
+     * The mute holds for the life of this session, not of one connection: a
+     * track muted before or during a reconnect, LiveKit's restart, or SFU
+     * fallback is still muted on the connection that comes back, and is
+     * announced muted there, never briefly live. A track retracted with
+     * [`MediaSession::unpublish`] is not republished.
+     *
      * Errors if nothing of that kind is currently published.
      */
     func setLocalMuted(kind: FfiStreamKind, muted: Bool) async throws 
@@ -2719,6 +2741,29 @@ public protocol MediaSessionProtocol: AnyObject, Sendable {
      * a good value (1 in spotlight). Default 0: always rank.
      */
     func setRankingThreshold(tiles: UInt32) 
+    
+    /**
+     * Whether other members' video is received.
+     *
+     * `false` pauses every remote camera and screen-share stream, on every
+     * SFU this session receives from, now and for streams that appear later;
+     * while it is `false` a newly published video is not subscribed at all,
+     * so the SFU sends none of it. Audio, a screen share's included, is never
+     * affected.
+     *
+     * Takes effect at once, without the debounce of
+     * [`MediaSession::set_constraints`]. Holds for the life of this session:
+     * through our own reconnects, LiveKit's restarts, SFU fallback and
+     * members moving SFU. A new session starts with `true`, so call this
+     * right after creating one to have it in place before the first roster.
+     *
+     * It overrides per-stream constraints rather than replacing them: while
+     * `false`, `set_constraints` is still accepted and stored, and nothing
+     * it sets lifts the pause, whatever order the two calls come in. `true`
+     * restores each stream's own last constraints; a video stream nobody has
+     * constrained stays paused. Idempotent.
+     */
+    func setReceiveVideo(receive: Bool) 
     
     /**
      * Retract one of our own publications, so peers drop the stream instead
@@ -2828,6 +2873,10 @@ open func audioStream(memberId: String, kind: FfiStreamKind) -> AudioFrameStream
     
     /**
      * End the media session while staying joined. Not needed after leaving.
+     *
+     * Returns within [`DISCONNECT_BUDGET`] whatever the SFU or libwebrtc do,
+     * so a hang-up never waits on it (034 R8); a close still running then
+     * finishes in the background.
      *
      * (Named `disconnect` rather than `close`: uniffi already gives every
      * Kotlin object an `AutoCloseable.close()` for handle disposal, and a
@@ -3084,6 +3133,19 @@ open func receiveStatsFor(streams: [FfiStreamRef])async  -> [FfiStreamStats]  {
 }
     
     /**
+     * Whether other members' video is received: the last
+     * [`MediaSession::set_receive_video`] on this session, `true` until the
+     * first (a new session starts receiving). No event announces a change:
+     * only the app changes it.
+     */
+open func receivesVideo() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_matrix_rtc_ffi_fn_method_mediasession_receives_video(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * The tile roster as it stands now.
      */
 open func roster() -> FfiTileRoster  {
@@ -3096,6 +3158,10 @@ open func roster() -> FfiTileRoster  {
     /**
      * Set the subscription constraints for one stream of one participant.
      * Debounced and re-applied automatically when the stream (re)appears.
+     *
+     * A video stream with no constraints is paused: a new remote camera or
+     * screen share does not play until the app constrains it. Constraints
+     * can be set before the stream exists, and apply when it appears.
      */
 open func setConstraints(memberId: String, kind: FfiStreamKind, constraints: FfiMediaConstraints)  {try! rustCall() {
     uniffi_matrix_rtc_ffi_fn_method_mediasession_set_constraints(self.uniffiClonePointer(),
@@ -3131,6 +3197,12 @@ open func setDetailWindow(offset: UInt32, len: UInt32, also: [FfiTileId])  {try!
      * render its own state from the same source it renders everyone else's
      * instead of keeping a parallel copy.
      *
+     * The mute holds for the life of this session, not of one connection: a
+     * track muted before or during a reconnect, LiveKit's restart, or SFU
+     * fallback is still muted on the connection that comes back, and is
+     * announced muted there, never briefly live. A track retracted with
+     * [`MediaSession::unpublish`] is not republished.
+     *
      * Errors if nothing of that kind is currently published.
      */
 open func setLocalMuted(kind: FfiStreamKind, muted: Bool)async throws   {
@@ -3159,6 +3231,34 @@ open func setLocalMuted(kind: FfiStreamKind, muted: Bool)async throws   {
 open func setRankingThreshold(tiles: UInt32)  {try! rustCall() {
     uniffi_matrix_rtc_ffi_fn_method_mediasession_set_ranking_threshold(self.uniffiClonePointer(),
         FfiConverterUInt32.lower(tiles),$0
+    )
+}
+}
+    
+    /**
+     * Whether other members' video is received.
+     *
+     * `false` pauses every remote camera and screen-share stream, on every
+     * SFU this session receives from, now and for streams that appear later;
+     * while it is `false` a newly published video is not subscribed at all,
+     * so the SFU sends none of it. Audio, a screen share's included, is never
+     * affected.
+     *
+     * Takes effect at once, without the debounce of
+     * [`MediaSession::set_constraints`]. Holds for the life of this session:
+     * through our own reconnects, LiveKit's restarts, SFU fallback and
+     * members moving SFU. A new session starts with `true`, so call this
+     * right after creating one to have it in place before the first roster.
+     *
+     * It overrides per-stream constraints rather than replacing them: while
+     * `false`, `set_constraints` is still accepted and stored, and nothing
+     * it sets lifts the pause, whatever order the two calls come in. `true`
+     * restores each stream's own last constraints; a video stream nobody has
+     * constrained stays paused. Idempotent.
+     */
+open func setReceiveVideo(receive: Bool)  {try! rustCall() {
+    uniffi_matrix_rtc_ffi_fn_method_mediasession_set_receive_video(self.uniffiClonePointer(),
+        FfiConverterBool.lower(receive),$0
     )
 }
 }
@@ -7237,7 +7337,8 @@ public func FfiConverterTypeFfiLocalState_lower(_ value: FfiLocalState) -> RustB
 public struct FfiMediaConstraints {
     /**
      * `false` releases the stream as fully as the transport supports; use
-     * for closed tiles, not scroll-by invisibility.
+     * for closed tiles, not scroll-by invisibility. LiveKit currently
+     * pauses it, as for `visible: false`.
      */
     public var enabled: Bool
     /**
@@ -7245,28 +7346,21 @@ public struct FfiMediaConstraints {
      */
     public var visible: Bool
     public var detail: FfiVideoDetail
-    /**
-     * Pause all video of this participant, keep audio.
-     */
-    public var lowBandwidth: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(
         /**
          * `false` releases the stream as fully as the transport supports; use
-         * for closed tiles, not scroll-by invisibility.
+         * for closed tiles, not scroll-by invisibility. LiveKit currently
+         * pauses it, as for `visible: false`.
          */enabled: Bool, 
         /**
          * `false` pauses the stream (no data, instant resume).
-         */visible: Bool, detail: FfiVideoDetail, 
-        /**
-         * Pause all video of this participant, keep audio.
-         */lowBandwidth: Bool) {
+         */visible: Bool, detail: FfiVideoDetail) {
         self.enabled = enabled
         self.visible = visible
         self.detail = detail
-        self.lowBandwidth = lowBandwidth
     }
 }
 
@@ -7286,9 +7380,6 @@ extension FfiMediaConstraints: Equatable, Hashable {
         if lhs.detail != rhs.detail {
             return false
         }
-        if lhs.lowBandwidth != rhs.lowBandwidth {
-            return false
-        }
         return true
     }
 
@@ -7296,7 +7387,6 @@ extension FfiMediaConstraints: Equatable, Hashable {
         hasher.combine(enabled)
         hasher.combine(visible)
         hasher.combine(detail)
-        hasher.combine(lowBandwidth)
     }
 }
 
@@ -7311,8 +7401,7 @@ public struct FfiConverterTypeFfiMediaConstraints: FfiConverterRustBuffer {
             try FfiMediaConstraints(
                 enabled: FfiConverterBool.read(from: &buf), 
                 visible: FfiConverterBool.read(from: &buf), 
-                detail: FfiConverterTypeFfiVideoDetail.read(from: &buf), 
-                lowBandwidth: FfiConverterBool.read(from: &buf)
+                detail: FfiConverterTypeFfiVideoDetail.read(from: &buf)
         )
     }
 
@@ -7320,7 +7409,6 @@ public struct FfiConverterTypeFfiMediaConstraints: FfiConverterRustBuffer {
         FfiConverterBool.write(value.enabled, into: &buf)
         FfiConverterBool.write(value.visible, into: &buf)
         FfiConverterTypeFfiVideoDetail.write(value.detail, into: &buf)
-        FfiConverterBool.write(value.lowBandwidth, into: &buf)
     }
 }
 
@@ -8248,6 +8336,11 @@ public struct FfiReceiveStats {
      * than the sample totals, which one long outage inflates.
      */
     public var concealmentEvents: UInt64
+    /**
+     * The codec being decoded, as a MIME type (`video/VP9`, `audio/opus`).
+     * `null` until a report names one.
+     */
+    public var codec: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -8284,7 +8377,11 @@ public struct FfiReceiveStats {
         /**
          * How many separate times concealment kicked in — a better gap counter
          * than the sample totals, which one long outage inflates.
-         */concealmentEvents: UInt64) {
+         */concealmentEvents: UInt64, 
+        /**
+         * The codec being decoded, as a MIME type (`video/VP9`, `audio/opus`).
+         * `null` until a report names one.
+         */codec: String?) {
         self.packetsReceived = packetsReceived
         self.packetsLost = packetsLost
         self.bytesReceived = bytesReceived
@@ -8295,6 +8392,7 @@ public struct FfiReceiveStats {
         self.concealedSamples = concealedSamples
         self.silentConcealedSamples = silentConcealedSamples
         self.concealmentEvents = concealmentEvents
+        self.codec = codec
     }
 }
 
@@ -8335,6 +8433,9 @@ extension FfiReceiveStats: Equatable, Hashable {
         if lhs.concealmentEvents != rhs.concealmentEvents {
             return false
         }
+        if lhs.codec != rhs.codec {
+            return false
+        }
         return true
     }
 
@@ -8349,6 +8450,7 @@ extension FfiReceiveStats: Equatable, Hashable {
         hasher.combine(concealedSamples)
         hasher.combine(silentConcealedSamples)
         hasher.combine(concealmentEvents)
+        hasher.combine(codec)
     }
 }
 
@@ -8370,7 +8472,8 @@ public struct FfiConverterTypeFfiReceiveStats: FfiConverterRustBuffer {
                 totalSamplesReceived: FfiConverterUInt64.read(from: &buf), 
                 concealedSamples: FfiConverterUInt64.read(from: &buf), 
                 silentConcealedSamples: FfiConverterUInt64.read(from: &buf), 
-                concealmentEvents: FfiConverterUInt64.read(from: &buf)
+                concealmentEvents: FfiConverterUInt64.read(from: &buf), 
+                codec: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -8385,6 +8488,7 @@ public struct FfiConverterTypeFfiReceiveStats: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.concealedSamples, into: &buf)
         FfiConverterUInt64.write(value.silentConcealedSamples, into: &buf)
         FfiConverterUInt64.write(value.concealmentEvents, into: &buf)
+        FfiConverterOptionString.write(value.codec, into: &buf)
     }
 }
 
@@ -8801,11 +8905,21 @@ public func FfiConverterTypeFfiSendLayerStats_lower(_ value: FfiSendLayerStats) 
  */
 public struct FfiSendStats {
     public var layers: [FfiSendLayerStats]
+    /**
+     * The codec being encoded, as a MIME type (`video/VP9`): the one
+     * negotiated, which may not be the [`FfiVideoCodecPreference`] asked for.
+     */
+    public var codec: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(layers: [FfiSendLayerStats]) {
+    public init(layers: [FfiSendLayerStats], 
+        /**
+         * The codec being encoded, as a MIME type (`video/VP9`): the one
+         * negotiated, which may not be the [`FfiVideoCodecPreference`] asked for.
+         */codec: String?) {
         self.layers = layers
+        self.codec = codec
     }
 }
 
@@ -8819,11 +8933,15 @@ extension FfiSendStats: Equatable, Hashable {
         if lhs.layers != rhs.layers {
             return false
         }
+        if lhs.codec != rhs.codec {
+            return false
+        }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(layers)
+        hasher.combine(codec)
     }
 }
 
@@ -8836,12 +8954,14 @@ public struct FfiConverterTypeFfiSendStats: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSendStats {
         return
             try FfiSendStats(
-                layers: FfiConverterSequenceTypeFfiSendLayerStats.read(from: &buf)
+                layers: FfiConverterSequenceTypeFfiSendLayerStats.read(from: &buf), 
+                codec: FfiConverterOptionString.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiSendStats, into buf: inout [UInt8]) {
         FfiConverterSequenceTypeFfiSendLayerStats.write(value.layers, into: &buf)
+        FfiConverterOptionString.write(value.codec, into: &buf)
     }
 }
 
@@ -10174,6 +10294,13 @@ public struct MediaSessionConfig {
      * an account of our homeserver. Off by default.
      */
     public var sfuFallback: Bool
+    /**
+     * TEMPORARY (spec 049): publish through the homeserver's `get_token`
+     * rather than `/sfu/get` when our transport names both `url` and
+     * `livekit_service_url`, if our homeserver answers it. Read once, here.
+     * Off by default.
+     */
+    public var allowLivekitGetToken: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -10191,10 +10318,17 @@ public struct MediaSessionConfig {
          * Whether our media may move to another member's SFU while ours is
          * down (034 R25, contract C11): only where that SFU accepts a token for
          * an account of our homeserver. Off by default.
-         */sfuFallback: Bool = false) {
+         */sfuFallback: Bool = false, 
+        /**
+         * TEMPORARY (spec 049): publish through the homeserver's `get_token`
+         * rather than `/sfu/get` when our transport names both `url` and
+         * `livekit_service_url`, if our homeserver answers it. Read once, here.
+         * Off by default.
+         */allowLivekitGetToken: Bool = false) {
         self.stability = stability
         self.ownReconnectBudgetMs = ownReconnectBudgetMs
         self.sfuFallback = sfuFallback
+        self.allowLivekitGetToken = allowLivekitGetToken
     }
 }
 
@@ -10214,6 +10348,9 @@ extension MediaSessionConfig: Equatable, Hashable {
         if lhs.sfuFallback != rhs.sfuFallback {
             return false
         }
+        if lhs.allowLivekitGetToken != rhs.allowLivekitGetToken {
+            return false
+        }
         return true
     }
 
@@ -10221,6 +10358,7 @@ extension MediaSessionConfig: Equatable, Hashable {
         hasher.combine(stability)
         hasher.combine(ownReconnectBudgetMs)
         hasher.combine(sfuFallback)
+        hasher.combine(allowLivekitGetToken)
     }
 }
 
@@ -10235,7 +10373,8 @@ public struct FfiConverterTypeMediaSessionConfig: FfiConverterRustBuffer {
             try MediaSessionConfig(
                 stability: FfiConverterOptionTypeFfiStabilityConfig.read(from: &buf), 
                 ownReconnectBudgetMs: FfiConverterOptionUInt64.read(from: &buf), 
-                sfuFallback: FfiConverterBool.read(from: &buf)
+                sfuFallback: FfiConverterBool.read(from: &buf), 
+                allowLivekitGetToken: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -10243,6 +10382,7 @@ public struct FfiConverterTypeMediaSessionConfig: FfiConverterRustBuffer {
         FfiConverterOptionTypeFfiStabilityConfig.write(value.stability, into: &buf)
         FfiConverterOptionUInt64.write(value.ownReconnectBudgetMs, into: &buf)
         FfiConverterBool.write(value.sfuFallback, into: &buf)
+        FfiConverterBool.write(value.allowLivekitGetToken, into: &buf)
     }
 }
 
@@ -15391,7 +15531,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_audio_stream() != 28423) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_disconnect() != 1846) {
+    if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_disconnect() != 49876) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_interruptions() != 5226) {
@@ -15427,19 +15567,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_receive_stats_for() != 63838) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_receives_video() != 4397) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_roster() != 45494) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_set_constraints() != 49984) {
+    if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_set_constraints() != 57145) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_set_detail_window() != 26972) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_set_local_muted() != 9215) {
+    if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_set_local_muted() != 6248) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_set_ranking_threshold() != 56284) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_set_receive_video() != 12170) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_matrix_rtc_ffi_checksum_method_mediasession_unpublish() != 65138) {

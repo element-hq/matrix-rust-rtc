@@ -8,6 +8,10 @@ log only.
 
 ## Unreleased
 
+## v0.6.1 - 2026-12-01
+
+v0.6.0 was skipped: Maven Central refused it over the organisation's monthly quota.
+
 ### Added
 
 - Receive and send stats now report the codec in use (`codec`, a MIME type such as `video/VP9`).
