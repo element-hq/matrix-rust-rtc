@@ -410,8 +410,8 @@ pub struct EncryptionManager<T: MatrixBackend> {
     /// Current outbound key (None if not joined)
     outbound_key: Arc<RwLock<Option<OutboundEncryptionKey>>>,
 
-    /// Inbound keys from other participants, keyed by member_id
-    inbound_keys: Arc<RwLock<HashMap<String, Vec<InboundEncryptionKey>>>>,
+    /// Inbound keys from other participants, by the member event each belongs to.
+    inbound_keys: Arc<RwLock<HashMap<MemberRef, Vec<InboundEncryptionKey>>>>,
 
     /// Configuration
     config: EncryptionConfig,
@@ -660,11 +660,9 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             let guard = self.get_memberships.lock().unwrap();
             guard()
         };
-        for (member_id, keys) in self.get_all_inbound_keys() {
-            let Some(membership) = memberships
-                .iter()
-                .find(|membership| membership.member_id == member_id)
-            else {
+        for (member, keys) in self.get_all_inbound_keys() {
+            let member_id = &member.member_id;
+            let Some(membership) = membership_for_key(&memberships, &member) else {
                 // No membership means no identity to derive; the key stays
                 // stored and will be signalled if their membership shows up.
                 log::debug!("not replaying keys for {member_id}: no known membership");
@@ -935,9 +933,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         };
 
         for pending in keys_to_process {
-            let membership = known_memberships
-                .iter()
-                .find(|m| m.member_id == pending.key.member_id);
+            let membership = membership_for_key(&known_memberships, &pending.key.member());
 
             match membership {
                 // The membership is now known, so the MSC4143 sender/device
@@ -1664,8 +1660,10 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         let mut addressed = Vec::with_capacity(targets.len());
 
         for target in targets {
-            let Some(membership) = memberships.iter().find(|m| m.member_id == target.member_id)
-            else {
+            let Some(membership) = membership_for_key(
+                &memberships,
+                &MemberRef::new(&target.user_id, &target.member_id),
+            ) else {
                 log::warn!(
                     "[{}/{}] cannot send key to member {}: no matching membership found",
                     self.room_id,
@@ -1947,6 +1945,12 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         let inbound_key = InboundEncryptionKey {
             key: key_bytes,
             key_index: received.key_index,
+            // `verify_origin` passed, so the origin is `Encrypted` and names one.
+            sender: received
+                .origin
+                .sender_user_id()
+                .unwrap_or_default()
+                .to_owned(),
             member_id: received.member_id.clone(),
             creation_ts: self.timestamp_ms(),
         };
@@ -1956,9 +1960,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             let guard = self.get_memberships.lock().unwrap();
             (guard)()
         };
-        let membership = known_memberships
-            .iter()
-            .find(|m| m.member_id == received.member_id);
+        let membership = membership_for_key(&known_memberships, &inbound_key.member());
 
         match membership {
             Some(membership) => {
@@ -2023,7 +2025,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             // (member, index) for the life of the session. This is the only place
             // keys are added, so it is the only place the buffer can grow.
             guard.cleanup(key.creation_ts);
-            guard.check_and_add(key.member_id.clone(), key.key_index, key.creation_ts)
+            guard.check_and_add(&key.member(), key.key_index, key.creation_ts)
         };
 
         if outdated {
@@ -2068,10 +2070,9 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         // deciding which one the transport ends up installed with — and replaying
         // the older one last silently downgrades us to a key the sender has
         // stopped using.
-        let map_key = key.member_id.clone();
         {
             let mut guard = self.inbound_keys.write().unwrap();
-            let held = guard.entry(map_key).or_default();
+            let held = guard.entry(key.member()).or_default();
             match held
                 .iter_mut()
                 .find(|existing| existing.key_index == key.key_index)
@@ -2140,10 +2141,10 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         }
     }
 
-    /// Gets all inbound keys for a specific participant by member_id.
-    pub fn get_inbound_keys(&self, member_id: &str) -> Vec<InboundEncryptionKey> {
+    /// Gets all inbound keys held for one member event.
+    pub fn get_inbound_keys(&self, member: &MemberRef) -> Vec<InboundEncryptionKey> {
         let inbound_keys = self.inbound_keys.read().unwrap();
-        inbound_keys.get(member_id).cloned().unwrap_or_default()
+        inbound_keys.get(member).cloned().unwrap_or_default()
     }
 
     /// Gets the current outbound key.
@@ -2151,10 +2152,20 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         self.outbound_key.read().unwrap().clone()
     }
 
-    /// Gets all stored inbound keys.
-    pub fn get_all_inbound_keys(&self) -> HashMap<String, Vec<InboundEncryptionKey>> {
+    /// Gets all stored inbound keys, by the member event each belongs to.
+    pub fn get_all_inbound_keys(&self) -> HashMap<MemberRef, Vec<InboundEncryptionKey>> {
         self.inbound_keys.read().unwrap().clone()
     }
+}
+
+/// The membership `member` names.
+fn membership_for_key<'a>(
+    memberships: &'a [JoinedMembership],
+    member: &MemberRef,
+) -> Option<&'a JoinedMembership> {
+    memberships
+        .iter()
+        .find(|m| m.sender == member.sender && m.member_id == member.member_id)
 }
 
 impl<T: MatrixBackend + 'static> Clone for EncryptionManager<T> {
@@ -3023,7 +3034,9 @@ mod tests {
             "an identical key was imported twice"
         );
         assert_eq!(
-            manager.get_inbound_keys("bob-device456-uuid").len(),
+            manager
+                .get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"))
+                .len(),
             1,
             "an identical key was stored twice"
         );
@@ -3299,7 +3312,8 @@ mod tests {
             .expect("receive_key should succeed");
 
         // Check that key was stored
-        let keys = manager.get_inbound_keys("bob-device456-uuid");
+        let keys =
+            manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].key_index, 0);
         assert_eq!(keys[0].key, vec![1u8; 32]);
@@ -3340,7 +3354,8 @@ mod tests {
 
         // One entry per index, holding the newest material — so a later replay
         // cannot reinstall the superseded key.
-        let keys = manager.get_inbound_keys("bob-device456-uuid");
+        let keys =
+            manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(keys.len(), 1, "an index should not accumulate keys");
         assert_eq!(keys[0].key_index, 1);
         assert_eq!(keys[0].key, vec![2u8; 32], "the rekey should have won");
@@ -3363,13 +3378,16 @@ mod tests {
         manager: &EncryptionManager<NoopBackend>,
         key: ReceivedEncryptionKey,
     ) {
-        let member_id = key.member_id.clone();
+        let member = MemberRef::new(
+            key.origin.sender_user_id().unwrap_or_default(),
+            &key.member_id,
+        );
         manager
             .receive_key(key)
             .await
             .expect("a discarded key is not an error");
         assert!(
-            manager.get_inbound_keys(&member_id).is_empty(),
+            manager.get_inbound_keys(&member).is_empty(),
             "key should have been discarded"
         );
     }
@@ -3577,7 +3595,12 @@ mod tests {
             .receive_key(bob_key(vec![1u8; 32], 0))
             .await
             .expect("should succeed");
-        assert_eq!(manager.get_inbound_keys("bob-device456-uuid").len(), 1);
+        assert_eq!(
+            manager
+                .get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"))
+                .len(),
+            1
+        );
 
         // A claim naming some other device is not a licence to accept anything:
         // the key came from `device456`, so it does not match.
@@ -3615,7 +3638,12 @@ mod tests {
         };
         manager.receive_key(key).await.expect("should succeed");
 
-        assert_eq!(manager.get_inbound_keys("bob-device456-uuid").len(), 1);
+        assert_eq!(
+            manager
+                .get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"))
+                .len(),
+            1
+        );
     }
 
     /// The manager fans keys out to every session in a room, so a key naming a
@@ -3626,6 +3654,177 @@ mod tests {
         let mut key = bob_key(vec![1u8; 32], 0);
         key.room_id = "!other:example.org".to_string();
         assert_discarded(&manager, key).await;
+    }
+
+    /// Mallory's membership, published under Bob's `member_id`: the id is
+    /// content, so nothing stops a room member from reusing another's.
+    fn mallory_as_bob() -> JoinedMembership {
+        JoinedMembership {
+            sender: "@mallory:example.org".to_string(),
+            origin: EventOrigin::encrypted(Some("MALLORYDEV".to_string())),
+            sticky_key: "mallory-sticky".to_string(),
+            ..bob_membership()
+        }
+    }
+
+    fn mallory_key_as_bob(key: Vec<u8>, index: u8) -> ReceivedEncryptionKey {
+        ReceivedEncryptionKey {
+            origin: KeyOrigin::Encrypted {
+                sender_user_id: "@mallory:example.org".to_string(),
+                sender_device_id: Some("MALLORYDEV".to_string()),
+                sender_is_confirmed: true,
+            },
+            ..bob_key(key, index)
+        }
+    }
+
+    /// With Mallory's copy of Bob's id listed first, Bob's key is still checked
+    /// against Bob's membership and stored as his, and Mallory's lands under
+    /// Mallory, never over Bob's.
+    #[tokio::test]
+    async fn a_peer_reusing_another_members_id_cannot_shadow_its_keys() {
+        let get_memberships = create_mock_get_memberships(vec![mallory_as_bob(), bob_membership()]);
+        let mut manager = EncryptionManager::new(
+            Arc::new(NoopBackend),
+            USER_ID.to_string(),
+            DEVICE_ID.to_string(),
+            MEMBER_ID.to_string(),
+            ROOM_ID.to_string(),
+            SLOT_ID.to_string(),
+            get_memberships,
+        );
+        let handler = Arc::new(RecordingHandler::default());
+        manager.set_signal_handler(handler.clone());
+        manager.set_identity_mapper(Arc::new(|subject: &IdentitySubject<'_>| {
+            Some(RtcIdentity::Single(format!(
+                "{}:{}",
+                subject.user_id, subject.member_id
+            )))
+        }));
+
+        manager
+            .receive_key(bob_key(vec![1u8; 32], 0))
+            .await
+            .unwrap();
+        manager
+            .receive_key(mallory_key_as_bob(vec![2u8; 32], 0))
+            .await
+            .unwrap();
+
+        let bobs =
+            manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
+        assert_eq!(bobs.len(), 1, "bob's key is held under bob");
+        assert_eq!(
+            bobs[0].key,
+            vec![1u8; 32],
+            "and was not replaced by mallory's"
+        );
+        let mallorys = manager.get_inbound_keys(&MemberRef::new(
+            "@mallory:example.org",
+            "bob-device456-uuid",
+        ));
+        assert_eq!(mallorys.len(), 1, "mallory's key is held under mallory");
+        assert_eq!(mallorys[0].key, vec![2u8; 32]);
+        assert!(
+            handler.discarded.lock().unwrap().is_empty(),
+            "both keys match the membership their sender published"
+        );
+        assert_eq!(
+            handler.identities(),
+            vec![
+                "@bob:example.org:bob-device456-uuid".to_string(),
+                "@mallory:example.org:bob-device456-uuid".to_string(),
+            ],
+            "each key is signalled under its own sender's identity"
+        );
+    }
+
+    /// Bob's key arriving while only Mallory's copy of his id is known waits
+    /// for Bob's membership rather than being checked against Mallory's.
+    #[tokio::test]
+    async fn a_key_is_held_for_its_own_senders_membership_not_an_impostors() {
+        let memberships = Arc::new(Mutex::new(vec![mallory_as_bob()]));
+        let manager = {
+            let memberships = memberships.clone();
+            EncryptionManager::new(
+                Arc::new(NoopBackend),
+                USER_ID.to_string(),
+                DEVICE_ID.to_string(),
+                MEMBER_ID.to_string(),
+                ROOM_ID.to_string(),
+                SLOT_ID.to_string(),
+                move || memberships.lock().unwrap().clone(),
+            )
+        };
+
+        manager
+            .receive_key(bob_key(vec![1u8; 32], 0))
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .get_inbound_keys(&MemberRef::new(
+                    "@mallory:example.org",
+                    "bob-device456-uuid"
+                ))
+                .is_empty(),
+            "bob's key is not mallory's"
+        );
+        assert!(
+            manager
+                .get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"))
+                .is_empty(),
+            "and cannot be verified until bob's membership arrives"
+        );
+
+        memberships.lock().unwrap().push(bob_membership());
+        manager.on_memberships_update().await.unwrap();
+
+        let bobs =
+            manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
+        assert_eq!(bobs.len(), 1);
+        assert_eq!(bobs[0].key, vec![1u8; 32]);
+    }
+
+    /// With Mallory listed first under Bob's id, our key still reaches Bob's
+    /// device.
+    #[tokio::test]
+    async fn a_peer_reusing_another_members_id_does_not_take_its_key_delivery() {
+        let mock_sender = Arc::new(MockBackend::new());
+        let get_memberships = create_mock_get_memberships(vec![mallory_as_bob(), bob_membership()]);
+        let manager = EncryptionManager::new(
+            mock_sender.clone(),
+            USER_ID.to_string(),
+            DEVICE_ID.to_string(),
+            MEMBER_ID.to_string(),
+            ROOM_ID.to_string(),
+            SLOT_ID.to_string(),
+            get_memberships,
+        );
+
+        manager.join().await.expect("join should succeed");
+        manager
+            .on_memberships_update()
+            .await
+            .expect("distribution should succeed");
+
+        assert_eq!(
+            to_device_recipients(&mock_sender),
+            vec![
+                ("@mallory:example.org".to_string(), "MALLORYDEV".to_string()),
+                ("@bob:example.org".to_string(), "device456".to_string()),
+            ],
+        );
+        let shared_with = manager.get_outbound_key().unwrap().shared_with;
+        assert_eq!(
+            shared_with.len(),
+            2,
+            "both participations are recorded as served"
+        );
+        assert!(
+            shared_with.iter().any(|p| p.user_id == "@bob:example.org"),
+            "bob is recorded as served, not just whoever holds his id"
+        );
     }
 
     /// A key arriving before its member event is held, then verified once the
@@ -3659,13 +3858,18 @@ mod tests {
             .receive_key(bob_key(vec![1u8; 32], 1))
             .await
             .unwrap();
-        assert!(manager.get_inbound_keys("bob-device456-uuid").is_empty());
+        assert!(
+            manager
+                .get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"))
+                .is_empty()
+        );
 
         // Bob's membership arrives; the buffer is drained and checked.
         *memberships.lock().unwrap() = vec![bob_membership()];
         manager.on_memberships_update().await.unwrap();
 
-        let keys = manager.get_inbound_keys("bob-device456-uuid");
+        let keys =
+            manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(keys.len(), 1, "only the genuine key should survive");
         assert_eq!(keys[0].key, vec![1u8; 32]);
     }
@@ -3689,7 +3893,8 @@ mod tests {
             .await
             .unwrap();
 
-        let keys = manager.get_inbound_keys("bob-device456-uuid");
+        let keys =
+            manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].key, vec![1u8; 32]);
     }

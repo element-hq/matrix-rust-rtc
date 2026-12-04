@@ -45,15 +45,39 @@ impl ParticipantDeviceInfo {
     /// Whether `other` is the same *join*, not merely the same member id.
     ///
     /// Key bookkeeping must compare participations by
-    /// `(member_id, membership_ts)`: under the pre-sticky Element Call dialect
-    /// a device that leaves and rejoins comes back under the member id it had
-    /// before, with a fresh session holding no keys — matching on `member_id`
-    /// alone would read the return as "already holds the key" and never send
-    /// it. The membership timestamp is new on each join, so it is what keeps
-    /// the two participations apart (the js-sdk compares `membershipTs` the
-    /// same way).
+    /// `(user_id, member_id, membership_ts)`. The user, for the reason given on
+    /// [`MemberRef`]. The timestamp, because under the pre-sticky Element Call
+    /// dialect a device that leaves and rejoins comes back under the member id
+    /// it had before, with a fresh session holding no keys — matching without it
+    /// would read the return as "already holds the key" and never send it (the
+    /// js-sdk compares `membershipTs` the same way).
     pub fn same_join(&self, other: &ParticipantDeviceInfo) -> bool {
-        self.member_id == other.member_id && self.membership_ts == other.membership_ts
+        self.user_id == other.user_id
+            && self.member_id == other.member_id
+            && self.membership_ts == other.membership_ts
+    }
+}
+
+/// What identifies a member event where keys are concerned: who published it
+/// and under which `member_id`.
+///
+/// Never the id alone: it is content, and any room member can publish a
+/// membership that reuses another's. The sender is authenticated, so the pair
+/// cannot be claimed by someone else.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MemberRef {
+    /// The user that published the member event.
+    pub sender: String,
+    /// The `member_id` in it.
+    pub member_id: String,
+}
+
+impl MemberRef {
+    pub fn new(sender: impl Into<String>, member_id: impl Into<String>) -> Self {
+        Self {
+            sender: sender.into(),
+            member_id: member_id.into(),
+        }
     }
 }
 
@@ -79,6 +103,16 @@ pub enum KeyOrigin {
     },
     /// The message arrived in the clear, so it has no authenticated sender.
     Cleartext,
+}
+
+impl KeyOrigin {
+    /// The authenticated sender, when there is one.
+    pub fn sender_user_id(&self) -> Option<&str> {
+        match self {
+            Self::Encrypted { sender_user_id, .. } => Some(sender_user_id),
+            Self::Cleartext => None,
+        }
+    }
 }
 
 /// Why an inbound `m.rtc.encryption_key` message was discarded.
@@ -173,10 +207,19 @@ pub struct InboundEncryptionKey {
     pub key: Vec<u8>,
     /// Key index (0-255), used in S-Frame headers
     pub key_index: u8,
+    /// The user that sent the key, as Olm decryption attributed it.
+    pub sender: String,
     /// The `member_id` from the sender's `m.rtc.member` event
     pub member_id: String,
     /// Timestamp (ms) when this key was created by the sender
     pub creation_ts: u64,
+}
+
+impl InboundEncryptionKey {
+    /// The member event this key belongs to.
+    pub fn member(&self) -> MemberRef {
+        MemberRef::new(&self.sender, &self.member_id)
+    }
 }
 
 /// An outbound encryption key for encrypting our own media.
@@ -326,9 +369,8 @@ impl Default for EncryptionConfig {
 /// timestamp at all.
 #[derive(Clone, Debug)]
 pub struct OutdatedKeyFilter {
-    /// Buffer tracking the latest timestamp per (member_id, key_index)
-    /// Key: "member_id:index", Value: timestamp
-    pub buffer: HashMap<String, u64>,
+    /// The latest timestamp seen per member event and key index.
+    pub buffer: HashMap<(MemberRef, u8), u64>,
     /// Buffer TTL in milliseconds - entries older than this will be cleaned up
     pub buffer_ttl_ms: u64,
 }
@@ -356,7 +398,7 @@ impl OutdatedKeyFilter {
     /// Returns `true` if the key should be dropped (outdated), `false` otherwise.
     ///
     /// # Arguments
-    /// * `member_id` - The member ID of the participant
+    /// * `member` - The member event the key belongs to
     /// * `key_index` - The key index
     /// * `candidate_ts` - The timestamp of the candidate key
     ///
@@ -372,9 +414,8 @@ impl OutdatedKeyFilter {
     /// encrypting with. Treating equal as outdated silently discarded it and left
     /// the stream undecryptable, which is the failure this filter exists to
     /// prevent.
-    pub fn is_outdated(&self, member_id: &str, key_index: u8, candidate_ts: u64) -> bool {
-        let key = format!("{}:{}", member_id, key_index);
-        if let Some(&existing_ts) = self.buffer.get(&key) {
+    pub fn is_outdated(&self, member: &MemberRef, key_index: u8, candidate_ts: u64) -> bool {
+        if let Some(&existing_ts) = self.buffer.get(&(member.clone(), key_index)) {
             // Only a strictly newer key already in hand makes this one outdated.
             if existing_ts > candidate_ts {
                 return true;
@@ -387,11 +428,11 @@ impl OutdatedKeyFilter {
     ///
     /// If the key is not outdated, it's added to the buffer.
     /// Returns `true` if the key was outdated (and should be dropped).
-    pub fn check_and_add(&mut self, member_id: String, key_index: u8, candidate_ts: u64) -> bool {
-        let outdated = self.is_outdated(&member_id, key_index, candidate_ts);
+    pub fn check_and_add(&mut self, member: &MemberRef, key_index: u8, candidate_ts: u64) -> bool {
+        let outdated = self.is_outdated(member, key_index, candidate_ts);
         if !outdated {
-            let key = format!("{}:{}", member_id, key_index);
-            self.buffer.insert(key, candidate_ts);
+            self.buffer
+                .insert((member.clone(), key_index), candidate_ts);
         }
         outdated
     }
@@ -434,89 +475,76 @@ mod tests {
     fn test_outdated_key_filter_not_outdated() {
         let filter = OutdatedKeyFilter::default();
 
-        let member_id = "@alice:example.org:device123".to_string();
+        let member = MemberRef::new("@alice:example.org", "alice-uuid");
 
         // First key at index 0 with timestamp 1000 - should not be outdated
-        assert!(!filter.is_outdated(&member_id, 0, 1000));
+        assert!(!filter.is_outdated(&member, 0, 1000));
     }
 
     #[test]
     fn test_outdated_key_filter_same_index_newer_timestamp() {
         let mut filter = OutdatedKeyFilter::default();
 
-        let member_id = "@alice:example.org:device123".to_string();
+        let member = MemberRef::new("@alice:example.org", "alice-uuid");
 
         // Add key at index 0 with timestamp 1000
-        filter
-            .buffer
-            .insert("@alice:example.org:device123:0".to_string(), 1000);
+        filter.buffer.insert((member.clone(), 0), 1000);
 
         // New key at same index with newer timestamp 2000 - should not be outdated
-        assert!(!filter.is_outdated(&member_id, 0, 2000));
+        assert!(!filter.is_outdated(&member, 0, 2000));
 
         // New key at same index with older timestamp 500 - should be outdated
-        assert!(filter.is_outdated(&member_id, 0, 500));
+        assert!(filter.is_outdated(&member, 0, 500));
     }
 
     #[test]
     fn test_outdated_key_filter_different_index() {
         let mut filter = OutdatedKeyFilter::default();
 
-        let member_id = "@alice:example.org:device123".to_string();
+        let member = MemberRef::new("@alice:example.org", "alice-uuid");
 
         // Add key at index 0 with timestamp 1000
-        filter
-            .buffer
-            .insert("@alice:example.org:device123:0".to_string(), 1000);
+        filter.buffer.insert((member.clone(), 0), 1000);
 
         // Key at index 1 should not be outdated regardless of timestamp
-        assert!(!filter.is_outdated(&member_id, 1, 500));
-        assert!(!filter.is_outdated(&member_id, 1, 2000));
+        assert!(!filter.is_outdated(&member, 1, 500));
+        assert!(!filter.is_outdated(&member, 1, 2000));
     }
 
     #[test]
     fn test_outdated_key_filter_check_and_add() {
         let mut filter = OutdatedKeyFilter::default();
 
-        let member_id = "@alice:example.org:device123".to_string();
+        let member = MemberRef::new("@alice:example.org", "alice-uuid");
 
         // First key at index 0 with ts=1000 - not outdated, should be added
-        assert!(!filter.check_and_add(member_id.clone(), 0, 1000));
-        assert!(filter.buffer.contains_key("@alice:example.org:device123:0"));
+        assert!(!filter.check_and_add(&member, 0, 1000));
+        assert!(filter.buffer.contains_key(&(member.clone(), 0)));
 
         // Second key at index 0 with ts=500 - outdated, should NOT be added
-        assert!(filter.check_and_add(member_id.clone(), 0, 500));
+        assert!(filter.check_and_add(&member, 0, 500));
         // Buffer should still have the first key
-        assert_eq!(
-            filter.buffer.get("@alice:example.org:device123:0"),
-            Some(&1000)
-        );
+        assert_eq!(filter.buffer.get(&(member.clone(), 0)), Some(&1000));
 
         // Third key at index 0 with ts=2000 - not outdated, should replace
-        assert!(!filter.check_and_add(member_id.clone(), 0, 2000));
-        assert_eq!(
-            filter.buffer.get("@alice:example.org:device123:0"),
-            Some(&2000)
-        );
+        assert!(!filter.check_and_add(&member, 0, 2000));
+        assert_eq!(filter.buffer.get(&(member.clone(), 0)), Some(&2000));
     }
 
     #[test]
     fn test_outdated_key_filter_cleanup() {
         let mut filter = OutdatedKeyFilter::with_ttl(1000); // 1 second TTL
+        let member = MemberRef::new("@alice:example.org", "alice-uuid");
 
         // Add old key
-        filter
-            .buffer
-            .insert("@alice:example.org:device123:0".to_string(), 1000);
+        filter.buffer.insert((member.clone(), 0), 1000);
 
         // Cleanup at ts=3000 - should remove key older than 1000ms
         filter.cleanup(3000);
         assert!(filter.buffer.is_empty());
 
         // Add recent key
-        filter
-            .buffer
-            .insert("@alice:example.org:device123:0".to_string(), 2500);
+        filter.buffer.insert((member.clone(), 0), 2500);
 
         // Cleanup at ts=3000 - should keep key (only 500ms old)
         filter.cleanup(3000);

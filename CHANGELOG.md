@@ -8,6 +8,14 @@ log only.
 
 ## Unreleased
 
+### Breaking
+
+- `EncryptionManager::get_inbound_keys` and `OutdatedKeyFilter` take a `MemberRef` (sender and member id) instead of a member id.
+
+### Fixed
+
+- A room member publishing a membership under another member's id can no longer get that member's media keys discarded or replaced.
+
 ## v0.6.1 - 2026-12-01
 
 v0.6.0 was skipped: Maven Central refused it over the organisation's monthly quota.
