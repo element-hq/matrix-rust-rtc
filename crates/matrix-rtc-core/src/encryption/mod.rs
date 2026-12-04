@@ -440,7 +440,7 @@ pub struct EncryptionManager<T: MatrixBackend> {
     key_buffer: Arc<Mutex<OutdatedKeyFilter>>,
 
     /// Keys that arrived before their membership was known (waiting for RTC membership)
-    keys_without_membership: Arc<Mutex<Vec<PendingInboundKey>>>,
+    keys_without_membership: Arc<Mutex<PendingKeys>>,
 
     /// Where "now" comes from (see [`RtcClock`]).
     clock: RtcClock,
@@ -565,7 +565,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             need_new_distribution: Arc::new(Mutex::new(false)),
             next_key_index: Arc::new(Mutex::new(0)),
             key_buffer: Arc::new(Mutex::new(OutdatedKeyFilter::default())),
-            keys_without_membership: Arc::new(Mutex::new(Vec::new())),
+            keys_without_membership: Arc::new(Mutex::new(PendingKeys::default())),
             clock: Arc::new(system_clock),
             superseded_key: Arc::new(RwLock::new(None)),
             rotation_due_at: Arc::new(watch::Sender::new(None)),
@@ -852,7 +852,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         let mut buffer = self.key_buffer.lock().unwrap();
         buffer.buffer.clear();
 
-        *self.keys_without_membership.lock().unwrap() = Vec::new();
+        self.keys_without_membership.lock().unwrap().clear();
 
         log::debug!(
             "[{}/{}] EncryptionManager state cleaned up",
@@ -924,7 +924,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             if waiting.is_empty() {
                 return;
             }
-            std::mem::take(&mut *waiting)
+            waiting.take()
         };
 
         let known_memberships = {
@@ -942,8 +942,22 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
                     self.accept_verified_key(pending.key, &pending.origin, membership)
                         .await
                 }
-                None => self.keys_without_membership.lock().unwrap().push(pending),
+                None => self.hold_pending_key(pending),
             }
+        }
+    }
+
+    /// Holds a key until its member event arrives, within the bounds of
+    /// [`PendingKeys`].
+    fn hold_pending_key(&self, pending: PendingInboundKey) {
+        let mut waiting = self.keys_without_membership.lock().unwrap();
+        if waiting.insert(pending) {
+            log::warn!(
+                "[{}/{}] evicted a key waiting for a member event ({} held)",
+                self.room_id,
+                self.slot_id,
+                waiting.len(),
+            );
         }
     }
 
@@ -1974,13 +1988,10 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
                     self.slot_id,
                     received.member_id
                 );
-                self.keys_without_membership
-                    .lock()
-                    .unwrap()
-                    .push(PendingInboundKey {
-                        key: inbound_key,
-                        origin: received.origin,
-                    });
+                self.hold_pending_key(PendingInboundKey {
+                    key: inbound_key,
+                    origin: received.origin,
+                });
             }
         }
 
@@ -3825,6 +3836,48 @@ mod tests {
             shared_with.iter().any(|p| p.user_id == "@bob:example.org"),
             "bob is recorded as served, not just whoever holds his id"
         );
+    }
+
+    /// A flood of keys naming members nobody has published leaves another
+    /// sender's early key in place, and that key is accepted once its
+    /// membership arrives.
+    #[tokio::test]
+    async fn a_flood_of_unmatched_keys_does_not_evict_a_genuine_early_key() {
+        let memberships = Arc::new(Mutex::new(Vec::new()));
+        let manager = {
+            let memberships = memberships.clone();
+            EncryptionManager::new(
+                Arc::new(NoopBackend),
+                USER_ID.to_string(),
+                DEVICE_ID.to_string(),
+                MEMBER_ID.to_string(),
+                ROOM_ID.to_string(),
+                SLOT_ID.to_string(),
+                move || memberships.lock().unwrap().clone(),
+            )
+        };
+
+        manager
+            .receive_key(bob_key(vec![1u8; 32], 0))
+            .await
+            .unwrap();
+        for n in 0..PENDING_KEYS_PER_SENDER * 4 {
+            let mut key = mallory_key_as_bob(vec![2u8; 32], 0);
+            key.member_id = format!("nobody-{n}");
+            manager.receive_key(key).await.unwrap();
+        }
+        assert_eq!(
+            manager.keys_without_membership.lock().unwrap().len(),
+            PENDING_KEYS_PER_SENDER + 1
+        );
+
+        *memberships.lock().unwrap() = vec![bob_membership()];
+        manager.on_memberships_update().await.unwrap();
+
+        let bobs =
+            manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
+        assert_eq!(bobs.len(), 1);
+        assert_eq!(bobs[0].key, vec![1u8; 32]);
     }
 
     /// A key arriving before its member event is held, then verified once the
