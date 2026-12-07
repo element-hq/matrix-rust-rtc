@@ -68,6 +68,7 @@ pub use own_membership::{
     DelayedLeaveSupport, KeepAliveInfo, MembershipTimings, OwnMembershipMachine,
     OwnMembershipState, transport_to_json,
 };
+pub use secrecy::{ExposeSecret, SecretSlice, SecretString};
 pub use session::{
     ApplicationInfo, DELAYED_LEAVE_HOLD, JoinedMembership, LeaveCode, LeaveReason, LeftMembership,
     MemberInfo, Membership, PendingLeave, RtcMembershipEvent, SlotSession,

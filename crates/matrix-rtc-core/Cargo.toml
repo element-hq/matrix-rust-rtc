@@ -27,6 +27,7 @@ base64 = "0.21"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Bounds the keys waiting for their member event (`PendingKeys`).
 lru = "0.19.2"
+secrecy = { version = "0.10.3", features = ["serde"] }
 
 # `rand` reaches getrandom 0.2, which has no wasm entropy source unless its
 # `js` feature is on and refuses to compile for wasm32-unknown-unknown without

@@ -50,7 +50,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
 use matrix_rtc_core::{
     CommandError, EncryptionConfig, EncryptionKeySignalHandler, EncryptionManager, EventOrigin,
-    IdentitySubject, JoinedMembership, KeyMaterialSignal, KeyOrigin, MatrixBackend,
+    ExposeSecret, IdentitySubject, JoinedMembership, KeyMaterialSignal, KeyOrigin, MatrixBackend,
     ReceivedEncryptionKey, ToDeviceDelivery, ToDeviceRecipient,
 };
 use serde_json::Value;
@@ -188,7 +188,7 @@ impl EncryptionKeySignalHandler for MediaSim {
         self.installs.lock().unwrap().push(Install {
             identity: signal.rtc_backend_identity,
             index: signal.key_index,
-            key: signal.key,
+            key: signal.key.expose_secret().to_vec(),
             usable_at_ms: self.clock.now() + signal.use_after_ms,
             signalled_at_ms: self.clock.now(),
         });
@@ -688,7 +688,7 @@ impl Call {
                 },
                 room_id: ROOM_ID.to_owned(),
                 member_id: message.from_member_id.clone(),
-                key_b64: general_purpose::STANDARD_NO_PAD.encode(&message.key),
+                key_b64: general_purpose::STANDARD_NO_PAD.encode(&message.key).into(),
                 key_index: message.index,
             })
             .await

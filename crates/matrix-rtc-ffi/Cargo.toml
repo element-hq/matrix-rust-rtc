@@ -92,4 +92,6 @@ webrtc-sys-build = { version = "0.3", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros", "test-util"] }
+# Decodes the media keys the leak test looks for in the log.
+base64 = "0.21"
 

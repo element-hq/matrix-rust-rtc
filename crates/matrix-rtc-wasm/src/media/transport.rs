@@ -39,8 +39,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
 use matrix_rtc_core::{
-    BackendError, IdentitySubject, JoinedMembership, LiveKitFlows, LiveKitTokenRequest,
-    MatrixBackend, RtcIdentity, RtcIdentityMapper, RtcTransport,
+    BackendError, ExposeSecret, IdentitySubject, JoinedMembership, LiveKitFlows,
+    LiveKitTokenRequest, MatrixBackend, RtcIdentity, RtcIdentityMapper, RtcTransport,
 };
 use matrix_rtc_transport::keys::FrameKeyRing;
 use matrix_rtc_transport::livekit::token::{legacy_token_request, parse_sfu_token};
@@ -390,7 +390,10 @@ impl JsConnector {
                             backend_error("homeserver livekit token", error)
                         }
                     })?;
-                return Ok(SfuToken { jwt, url });
+                return Ok(SfuToken {
+                    jwt: jwt.into(),
+                    url,
+                });
             }
             LiveKitTarget::SfuGet { service_url } => service_url,
         };
@@ -454,7 +457,7 @@ impl JsConnector {
         let request = serde_wasm_bindgen::to_value(&ConnectRequest {
             connection_key,
             sfu_url: &sfu_token.url,
-            jwt: &sfu_token.jwt,
+            jwt: sfu_token.jwt.expose_secret(),
             e2ee,
         })
         .map_err(|error| {

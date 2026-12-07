@@ -2839,6 +2839,7 @@ dependencies = [
  "proptest",
  "rand 0.8.8",
  "rand_core 0.6.4",
+ "secrecy",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2853,6 +2854,7 @@ version = "0.6.1"
 dependencies = [
  "android_logger",
  "async-trait",
+ "base64 0.21.7",
  "env_filter",
  "futures",
  "jni 0.21.1",
@@ -4729,6 +4731,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "secrecy"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
+dependencies = [
+ "serde",
+ "zeroize",
 ]
 
 [[package]]

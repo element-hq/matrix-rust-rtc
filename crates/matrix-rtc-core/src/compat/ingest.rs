@@ -418,7 +418,7 @@ impl IngestDialect for MembershipFormat {
             origin: key_origin(&message.encryption, &message.sender),
             room_id: key.room_id,
             member_id: key.member_id,
-            key_b64: key.key_b64,
+            key_b64: key.key_b64.into(),
             key_index: key.key_index,
         })
     }

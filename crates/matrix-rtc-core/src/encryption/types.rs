@@ -15,6 +15,8 @@ use std::num::NonZeroUsize;
 
 use lru::LruCache;
 
+use secrecy::{SecretSlice, SecretString};
+
 /// Unique identifier for a participant's device in an RTC session.
 ///
 /// MSC4143 uses `member_id` as the globally unique identifier for a participation
@@ -187,7 +189,7 @@ pub struct ReceivedEncryptionKey {
     /// `m.rtc.member` event.
     pub member_id: String,
     /// The key material, encoded per the message's `format`.
-    pub key_b64: String,
+    pub key_b64: SecretString,
     /// The rolling key index (0-255).
     pub key_index: u8,
 }
@@ -284,7 +286,7 @@ impl PendingKeys {
 #[derive(Clone, Debug)]
 pub struct InboundEncryptionKey {
     /// Raw key bytes (32 bytes for AES-256)
-    pub key: Vec<u8>,
+    pub key: SecretSlice<u8>,
     /// Key index (0-255), used in S-Frame headers
     pub key_index: u8,
     /// The user that sent the key, as Olm decryption attributed it.
@@ -309,7 +311,7 @@ impl InboundEncryptionKey {
 #[derive(Clone, Debug)]
 pub struct OutboundEncryptionKey {
     /// Raw key bytes (32 bytes for AES-256)
-    pub key: Vec<u8>,
+    pub key: SecretSlice<u8>,
     /// Key index (0-255)
     pub key_index: u8,
     /// Timestamp (ms) when this key was created
@@ -325,7 +327,7 @@ pub struct OutboundEncryptionKey {
 #[derive(Clone, Debug)]
 pub struct KeyMaterialSignal {
     /// Raw key bytes
-    pub key: Vec<u8>,
+    pub key: SecretSlice<u8>,
     /// Key index
     pub key_index: u8,
     /// RTC backend identity string for this participant
@@ -634,7 +636,7 @@ mod tests {
     fn pending(sender: &str, member_id: &str, key_index: u8, at: u64) -> PendingInboundKey {
         PendingInboundKey {
             key: InboundEncryptionKey {
-                key: vec![key_index; 32],
+                key: vec![key_index; 32].into(),
                 key_index,
                 sender: sender.to_owned(),
                 member_id: member_id.to_owned(),

@@ -15,7 +15,7 @@
 //! is wired to a particular Matrix SDK.
 //!
 
-use matrix_rtc_core::OpenIdToken;
+use matrix_rtc_core::{ExposeSecret, OpenIdToken};
 pub use matrix_rtc_transport::livekit::token::SfuToken;
 use matrix_rtc_transport::livekit::token::{legacy_token_request, parse_sfu_token};
 
@@ -64,7 +64,7 @@ async fn post_for_token(
     log::debug!(
         "[{log_tag}] SFU token granted for {} (jwt {} chars)",
         token.url,
-        token.jwt.len(),
+        token.jwt.expose_secret().len(),
     );
     Ok(token)
 }

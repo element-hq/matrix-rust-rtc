@@ -718,7 +718,7 @@ pub fn parse_msc_key(message: &ToDeviceMessageIn) -> Option<ReceivedEncryptionKe
         origin: key_origin(&message.encryption, &message.sender),
         room_id: content.room_id,
         member_id: content.member_id,
-        key_b64: content.media_key.key,
+        key_b64: content.media_key.key.into(),
         key_index: content.media_key.index,
     })
 }

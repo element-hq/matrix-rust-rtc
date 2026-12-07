@@ -11,6 +11,7 @@ log only.
 ### Breaking
 
 - `EncryptionManager::get_inbound_keys` and `OutdatedKeyFilter` take a `MemberRef` (sender and member id) instead of a member id.
+- Media keys, the OpenID access token and the SFU JWT are `secrecy` types (`SecretSlice<u8>`, `SecretString`) that print redacted: read them with `expose_secret()`.
 
 ### Added
 
@@ -21,6 +22,7 @@ log only.
 - A room member publishing a membership under another member's id can no longer get that member's media keys discarded or replaced.
 - The FFI backend no longer writes media keys to the trace log when it sends them.
 - Media keys waiting for their member event are capped per sender and in total, so keys naming unknown members can no longer grow memory without bound.
+- `FfiOpenIdToken` no longer prints its access token in `Debug`.
 
 ## v0.6.1 - 2026-12-01
 

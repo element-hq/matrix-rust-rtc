@@ -727,7 +727,7 @@ impl MatrixBackend for SdkMatrixBackend {
             .await
             .map_err(backend_error)?;
         Ok(OpenIdToken {
-            access_token: response.access_token,
+            access_token: response.access_token.into(),
             token_type: response.token_type.to_string(),
             matrix_server_name: response.matrix_server_name.to_string(),
             expires_in: response.expires_in.as_secs(),

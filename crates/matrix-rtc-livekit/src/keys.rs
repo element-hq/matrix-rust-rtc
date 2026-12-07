@@ -204,7 +204,7 @@ mod tests {
 
         bridge
             .on_new_key_material(KeyMaterialSignal {
-                key: vec![4u8; 32],
+                key: vec![4u8; 32].into(),
                 key_index: u8::MAX,
                 rtc_backend_identity: "participant-p2".to_owned(),
                 use_after_ms: 0,
@@ -225,7 +225,7 @@ mod tests {
 
         bridge
             .on_new_key_material(KeyMaterialSignal {
-                key: vec![9u8; 32],
+                key: vec![9u8; 32].into(),
                 key_index: 3,
                 rtc_backend_identity: "participant-p1".to_owned(),
                 use_after_ms: 0,
@@ -248,7 +248,7 @@ mod tests {
         let bridge = msc4195_media_key_bridge(providers.clone());
         bridge
             .on_new_key_material(KeyMaterialSignal {
-                key: vec![7u8; 32],
+                key: vec![7u8; 32].into(),
                 key_index: 1,
                 rtc_backend_identity: "participant-p3".to_owned(),
                 use_after_ms: 0,

@@ -1676,6 +1676,8 @@ fn copy_plane(
 
 #[cfg(test)]
 mod tests {
+    use matrix_rtc_core::ExposeSecret;
+
     use super::*;
 
     fn codec_entry(id: &str, mime_type: &str) -> RtcStats {
@@ -1779,7 +1781,7 @@ mod tests {
         let token = acquire_token(&reqwest::Client::new(), &cs_api_config(), &backend)
             .await
             .expect("a token");
-        assert_eq!(token.jwt, "mock-jwt");
+        assert_eq!(token.jwt.expose_secret(), "mock-jwt");
         assert_eq!(token.url, "wss://sfu.other.org");
         assert_eq!(
             *backend.livekit_token_requests.lock().unwrap(),
