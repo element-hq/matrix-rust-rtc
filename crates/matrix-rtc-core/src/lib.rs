@@ -37,7 +37,7 @@ pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use base_rtc_room::BaseRtcRoom;
 pub use client::{BaseRoom, BaseRtcClient, BaseRtcRoomHandle, OpenError, RoomOptions};
 pub use encryption::types::{
-    EncryptionConfig, InboundEncryptionKey, KeyMaterialSignal, KeyOrigin, KeyRejection,
+    EncryptionConfig, InboundEncryptionKey, KeyMaterialSignal, KeyOrigin, KeyRejection, MemberRef,
     OutboundEncryptionKey, OutdatedKeyFilter, ParticipantDeviceInfo, ReceivedEncryptionKey,
 };
 pub use encryption::{
