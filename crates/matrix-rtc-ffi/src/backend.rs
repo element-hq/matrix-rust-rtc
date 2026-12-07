@@ -453,7 +453,6 @@ fn log_command<T>(what: &str, outcome: Result<T, CommandError>) -> Result<T, Com
     outcome
 }
 
-/// Kept at `trace`: the content of a to-device message is key material.
 fn trace_command_content(what: &str, content_json: &str) {
     log::trace!("command sending: {what} content={content_json}");
 }
@@ -603,7 +602,6 @@ impl CoreBackend for FfiBackend {
             "to-device type={message_type} to {} recipient(s)",
             recipients.len()
         );
-        trace_command_content(&what, &content_json);
         let recipients = recipients
             .into_iter()
             .map(|recipient| FfiToDeviceRecipient {
