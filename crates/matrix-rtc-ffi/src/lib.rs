@@ -377,7 +377,30 @@ impl RtcClient {
     /// Opening a room that already has a live room object is an error.
     /// Cancelling the call leaves nothing behind. Dropping the returned room
     /// ends its subscriptions without leaving; `shutdown` leaves first.
+    ///
+    /// Only where the bindings cancel a dropped future, as Kotlin's do. Swift's
+    /// never free a future before Rust completes it, so an open that never
+    /// seeds would hold the room for the life of the process: there, use
+    /// [`Self::open_room`], which hands the room back to be shut down.
     pub async fn room(
+        self: Arc<Self>,
+        room_id: String,
+        options: FfiRoomOptions,
+    ) -> Result<Arc<RtcRoom>, MatrixRtcFfiError> {
+        let room = self.open_room(room_id, options).await?;
+        room.wait_until_seeded().await?;
+        Ok(room)
+    }
+
+    /// Opens a room without waiting for its state: the library subscribes to
+    /// what the room needs in the given mode and returns at once. Await
+    /// [`RtcRoom::wait_until_seeded`] before joining or reading the room.
+    ///
+    /// The open is the caller's to give up on: [`RtcRoom::shutdown`] ends it
+    /// whether or not it has seeded, frees the room for the next open, and
+    /// fails a pending `wait_until_seeded`. Opening a room that already has a live room
+    /// object is an error.
+    pub async fn open_room(
         self: Arc<Self>,
         room_id: String,
         options: FfiRoomOptions,
@@ -393,11 +416,10 @@ impl RtcClient {
                     matrix_rtc_core::RoomOptions { format: compat },
                 )
                 .await?;
-            room.seeded().await;
-            log::info!("client: [{room_id}] open and seeded");
             Ok(Arc::new(RtcRoom {
                 room_id,
                 room: TokioRwLock::new(Some(room)),
+                shut_down: watch::Sender::new(false),
             }))
         })
         .await
@@ -411,16 +433,39 @@ pub struct RtcRoom {
     room_id: String,
     /// `None` once shut down.
     room: TokioRwLock<Option<call::RtcRoom<FfiBackend>>>,
+    /// Set as `shutdown` starts, before it takes the write lock: a
+    /// `wait_until_seeded` still waiting holds the read lock, and gives it up
+    /// on seeing this.
+    shut_down: watch::Sender<bool>,
 }
 
 impl RtcRoom {
-    async fn open(
+    /// The room, for what is meaningful before it has seeded: waiting for it,
+    /// and describing it.
+    async fn attached(
         &self,
     ) -> Result<tokio::sync::RwLockReadGuard<'_, call::RtcRoom<FfiBackend>>, MatrixRtcFfiError>
     {
         tokio::sync::RwLockReadGuard::try_map(self.room.read().await, Option::as_ref).map_err(
             |_| MatrixRtcFfiError::Attachment(format!("{} has been shut down", self.room_id)),
         )
+    }
+
+    /// The room, once seeded. Refused before: a join would go out not knowing
+    /// whether the room is encrypted, and a read would answer from no state.
+    /// `room` never hands one over unseeded; `open_room` does.
+    async fn open(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, call::RtcRoom<FfiBackend>>, MatrixRtcFfiError>
+    {
+        let room = self.attached().await?;
+        if !room.is_seeded() {
+            return Err(MatrixRtcFfiError::Attachment(format!(
+                "{} has not seeded yet: await wait_until_seeded first",
+                self.room_id
+            )));
+        }
+        Ok(room)
     }
 
     /// [`Self::join_call`] with the keep-alive interval spelled out, so a test
@@ -471,6 +516,21 @@ impl RtcRoom {
 impl RtcRoom {
     pub fn room_id(&self) -> String {
         self.room_id.clone()
+    }
+
+    /// Resolves once the room's current state is applied, so a `join_call`
+    /// issued afterwards sees it. Has no deadline: the room waits on every
+    /// subject the host's backend was asked for, and its log names any still
+    /// missing. Fails if the room is shut down first.
+    pub async fn wait_until_seeded(&self) -> Result<(), MatrixRtcFfiError> {
+        let mut shut_down = self.shut_down.subscribe();
+        let room = self.attached().await?;
+        tokio::select! {
+            () = room.seeded() => Ok(()),
+            _ = shut_down.wait_for(|shut_down| *shut_down) => Err(MatrixRtcFfiError::Attachment(
+                format!("{} was shut down before it seeded", self.room_id),
+            )),
+        }
     }
 
     /// Opens a slot, by publishing its `m.rtc.slot` state event.
@@ -558,7 +618,7 @@ impl RtcRoom {
     /// For bug reports and for answering "what does Rust think the state is
     /// right now?" without a debugger. Contains no key material.
     pub async fn debug_snapshot(&self) -> Result<String, MatrixRtcFfiError> {
-        Ok(self.open().await?.debug_snapshot().await.to_string())
+        Ok(self.attached().await?.debug_snapshot().await.to_string())
     }
 
     /// Joins a call slot, returning our participation in it.
@@ -583,12 +643,16 @@ impl RtcRoom {
 
     /// Leaves every slot joined through this room, then ends its
     /// subscriptions. Every call of the room is over afterwards; a second
-    /// shutdown is a no-op.
+    /// shutdown is a no-op. A room still seeding is given up: its
+    /// `wait_until_seeded` fails and the room can be opened again.
     ///
     /// (Named `shutdown` rather than `close`: uniffi already gives every
     /// object a `close()` — Kotlin's `AutoCloseable` — that frees it, which
     /// for a room is dropping it: its subscriptions end and nothing is left.)
     pub async fn shutdown(&self) {
+        // Before the write lock, which a waiting `wait_until_seeded` would otherwise
+        // hold off for good.
+        self.shut_down.send_replace(true);
         let room = self.room.write().await.take();
         match room {
             Some(room) => {
@@ -1464,6 +1528,89 @@ mod tests {
         wait_until(async || mock.live_subscriptions() == 0).await;
         let _room = open_call_room(&client, &mock).await;
         assert_eq!(mock.live_subscriptions(), 2);
+    }
+
+    /// The Swift bindings never cancel a future, so an open that never seeds
+    /// must be given up through the room it returned: shutting it down fails
+    /// the pending `wait_until_seeded` and frees the room for the next open.
+    #[tokio::test]
+    async fn shutting_down_a_room_still_seeding_fails_its_wait_and_frees_the_room() {
+        let mock = MockHost::new();
+        let client = RtcClient::new(mock.clone());
+        let first = client
+            .clone()
+            .open_room(ROOM.to_owned(), FfiRoomOptions::default())
+            .await
+            .expect("an open returns before it seeds");
+        assert_eq!(mock.live_subscriptions(), 2);
+
+        let waiting = tokio::spawn({
+            let first = first.clone();
+            async move { first.wait_until_seeded().await }
+        });
+        // Subscribed, never seeded: the wait is parked, holding the room.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "an unseeded room must not resolve");
+        let second = client
+            .clone()
+            .open_room(ROOM.to_owned(), FfiRoomOptions::default())
+            .await;
+        assert!(matches!(second, Err(MatrixRtcFfiError::Attachment(_))));
+        // Nothing reads or joins a room that has no state yet.
+        assert!(matches!(
+            first.clone().join_call(join_params()).await,
+            Err(MatrixRtcFfiError::Attachment(_))
+        ));
+        assert!(matches!(
+            first.member_count(SLOT.to_owned()).await,
+            Err(MatrixRtcFfiError::Attachment(_))
+        ));
+        assert!(mock.sent_types().is_empty(), "nothing went out");
+        assert!(
+            first.debug_snapshot().await.is_ok(),
+            "describable meanwhile"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), first.shutdown())
+            .await
+            .expect("a waiting wait_until_seeded must not hold the shutdown off");
+        let waited = waiting.await.expect("the wait task");
+        assert!(matches!(waited, Err(MatrixRtcFfiError::Attachment(_))));
+        assert_eq!(mock.live_subscriptions(), 0);
+
+        let _room = open_call_room(&client, &mock).await;
+        assert_eq!(mock.live_subscriptions(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_opened_room_seeds_once_the_host_delivers() {
+        let mock = MockHost::new();
+        let client = RtcClient::new(mock.clone());
+        let room = client
+            .clone()
+            .open_room(ROOM.to_owned(), FfiRoomOptions::default())
+            .await
+            .expect("open");
+        let sink = mock.room_sink(ROOM);
+        let subjects = mock.subjects(ROOM).expect("subscribed");
+        sink.on_encryption(false);
+        sink.on_joined_members(vec!["@alice:example.org".to_owned()]);
+        for event_type in &subjects.state_event_types {
+            if event_type == matrix_rtc_core::SLOT_EVENT_TYPE {
+                sink.on_state_events(event_type.clone(), vec![open_slot(None)]);
+            }
+        }
+        sink.on_sticky_events(Vec::new());
+
+        tokio::time::timeout(Duration::from_secs(2), room.wait_until_seeded())
+            .await
+            .expect("seeded in time")
+            .expect("seeded");
+        room.shutdown().await;
+        assert!(
+            room.wait_until_seeded().await.is_err(),
+            "a shut down room has nothing to wait on"
+        );
     }
 
     /// One room, three generations, one roster: a spec-current peer, a 2025
