@@ -15,6 +15,7 @@ log only.
 ### Fixed
 
 - A room member publishing a membership under another member's id can no longer get that member's media keys discarded or replaced.
+- The FFI backend no longer writes media keys to the trace log when it sends them.
 
 ## v0.6.1 - 2026-12-01
 
