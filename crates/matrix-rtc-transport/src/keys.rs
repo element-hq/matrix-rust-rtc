@@ -30,7 +30,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use matrix_rtc_core::{DiscardedKey, EncryptionKeySignalHandler, KeyMaterialSignal, MaybeSend};
+use matrix_rtc_core::{
+    DiscardedKey, EncryptionKeySignalHandler, ExposeSecret, KeyMaterialSignal, MaybeSend,
+    SecretSlice,
+};
 
 use matrix_rtc_core::executor as rt;
 
@@ -57,7 +60,7 @@ pub trait FrameKeyRing: MaybeSend {
 }
 
 /// A piece of media key material destined for the transport's frame cryptor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ParticipantKey {
     /// Transport-level participant identity the key belongs to (for LiveKit,
     /// the MSC4195 pseudonymous identity).
@@ -66,8 +69,18 @@ pub struct ParticipantKey {
     pub key_index: u8,
     /// Raw key bytes (key-derivation input material), as produced by
     /// `matrix-rtc-core`.
-    pub key: Vec<u8>,
+    pub key: SecretSlice<u8>,
 }
+
+impl PartialEq for ParticipantKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.rtc_backend_identity == other.rtc_backend_identity
+            && self.key_index == other.key_index
+            && self.key.expose_secret() == other.key.expose_secret()
+    }
+}
+
+impl Eq for ParticipantKey {}
 
 impl From<KeyMaterialSignal> for ParticipantKey {
     fn from(signal: KeyMaterialSignal) -> Self {
@@ -262,7 +275,11 @@ impl MediaKeyHandler {
             // survives.
             if u16::from(key.key_index) < ring.ring_size() {
                 if !ring
-                    .set_key(&key.rtc_backend_identity, key.key_index, key.key.clone())
+                    .set_key(
+                        &key.rtc_backend_identity,
+                        key.key_index,
+                        key.key.expose_secret().to_vec(),
+                    )
                     .await
                 {
                     rejected = true;
@@ -432,7 +449,7 @@ mod tests {
         for key_index in [0u8, 1] {
             handler
                 .on_new_key_material(KeyMaterialSignal {
-                    key: vec![key_index; 4],
+                    key: vec![key_index; 4].into(),
                     key_index,
                     rtc_backend_identity: "me".to_owned(),
                     use_after_ms: 0,
@@ -463,7 +480,7 @@ mod tests {
 
         handler
             .on_new_key_material(KeyMaterialSignal {
-                key: vec![9; 4],
+                key: vec![9; 4].into(),
                 key_index: 3,
                 rtc_backend_identity: "someone-else".to_owned(),
                 use_after_ms: 0,
@@ -495,7 +512,7 @@ mod tests {
 
         handler
             .on_new_key_material(KeyMaterialSignal {
-                key: vec![1; 4],
+                key: vec![1; 4].into(),
                 key_index: 2,
                 rtc_backend_identity: "me".to_owned(),
                 use_after_ms: 5_000,
@@ -516,7 +533,7 @@ mod tests {
         let handler = MediaKeyHandler::new();
         handler
             .on_new_key_material(KeyMaterialSignal {
-                key: vec![1, 2, 3, 4],
+                key: vec![1, 2, 3, 4].into(),
                 key_index: 7,
                 rtc_backend_identity: "participant-abc".to_owned(),
                 use_after_ms: 0,
@@ -528,7 +545,7 @@ mod tests {
             Some(ParticipantKey {
                 rtc_backend_identity: "participant-abc".to_owned(),
                 key_index: 7,
-                key: vec![1, 2, 3, 4],
+                key: vec![1, 2, 3, 4].into(),
             })
         );
         assert!(handler.key_for("unknown").is_none());
@@ -542,7 +559,7 @@ mod tests {
         let handler = MediaKeyHandler::new();
         handler
             .on_new_key_material(KeyMaterialSignal {
-                key: vec![7u8; 32],
+                key: vec![7u8; 32].into(),
                 key_index: 4,
                 rtc_backend_identity: "p".to_owned(),
                 use_after_ms: 60,
@@ -581,7 +598,7 @@ mod tests {
 
         handler
             .on_new_key_material(KeyMaterialSignal {
-                key: vec![7u8; 32],
+                key: vec![7u8; 32].into(),
                 key_index: 4,
                 rtc_backend_identity: "p".to_owned(),
                 use_after_ms: 60,
@@ -615,7 +632,7 @@ mod tests {
 
         handler
             .on_new_key_material(KeyMaterialSignal {
-                key: vec![7u8; 32],
+                key: vec![7u8; 32].into(),
                 key_index: 4,
                 rtc_backend_identity: "p".to_owned(),
                 use_after_ms: 0,
@@ -640,7 +657,7 @@ mod tests {
         for index in [1u8, 2u8, 3u8] {
             handler
                 .on_new_key_material(KeyMaterialSignal {
-                    key: vec![index; 32],
+                    key: vec![index; 32].into(),
                     key_index: index,
                     rtc_backend_identity: "p".to_owned(),
                     use_after_ms: 60,
@@ -659,7 +676,7 @@ mod tests {
         for index in [1u8, 2u8] {
             handler
                 .on_new_key_material(KeyMaterialSignal {
-                    key: vec![index],
+                    key: vec![index].into(),
                     key_index: index,
                     rtc_backend_identity: "p".to_owned(),
                     use_after_ms: 0,
@@ -704,7 +721,7 @@ mod tests {
         for key_index in [15u8, 16] {
             handler
                 .on_new_key_material(KeyMaterialSignal {
-                    key: vec![key_index; 32],
+                    key: vec![key_index; 32].into(),
                     key_index,
                     rtc_backend_identity: "me".to_owned(),
                     use_after_ms: 0,
@@ -755,7 +772,7 @@ mod tests {
 
         handler
             .on_new_key_material(KeyMaterialSignal {
-                key: vec![1u8; 32],
+                key: vec![1u8; 32].into(),
                 key_index: 1,
                 rtc_backend_identity: "me".to_owned(),
                 use_after_ms: 0,

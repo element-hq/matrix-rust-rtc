@@ -149,7 +149,7 @@ impl IngestDialect for StateDialect {
             origin: key_origin(&message.encryption, &message.sender),
             room_id: message.content["room_id"].as_str()?.to_owned(),
             member_id: "from-the-dialect".to_owned(),
-            key_b64: "a2V5".to_owned(),
+            key_b64: "a2V5".into(),
             key_index: 0,
         })
     }

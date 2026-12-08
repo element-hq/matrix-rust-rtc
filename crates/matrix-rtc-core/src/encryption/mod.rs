@@ -202,7 +202,7 @@
 //!     },
 //!     room_id: "!room:example.org".to_string(),
 //!     member_id: "bob-member-id".to_string(),
-//!     key_b64: general_purpose::STANDARD.encode(vec![1u8; 32]),
+//!     key_b64: general_purpose::STANDARD.encode(vec![1u8; 32]).into(),
 //!     key_index: 0,
 //! }).await.unwrap();
 //!
@@ -226,6 +226,7 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
+use secrecy::{ExposeSecret, SecretSlice};
 use serde_json::json;
 use tokio::sync::watch;
 use types::*;
@@ -504,7 +505,7 @@ pub(crate) enum KeyRetry {
 /// decrypt nothing until the window closed.
 #[derive(Clone, Debug)]
 struct SupersededKey {
-    key: Vec<u8>,
+    key: SecretSlice<u8>,
     key_index: u8,
     /// When its replacement takes over.
     in_use_until_ms: u64,
@@ -758,13 +759,13 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
     /// Generates a new secure random key, as long as our transports need.
     ///
     /// Uses cryptographically secure random number generation via `OsRng`.
-    pub fn generate_random_key(&self) -> Vec<u8> {
+    pub fn generate_random_key(&self) -> SecretSlice<u8> {
         use rand::RngCore;
         use rand_core::OsRng;
 
         let mut key = vec![0u8; self.own_key_len()];
         OsRng.fill_bytes(&mut key);
-        key
+        key.into()
     }
 
     /// Gets the next key index (0-255, wraps around).
@@ -1298,7 +1299,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         // the key and never re-sent to — they could not decrypt us for the rest
         // of the call. Recording only the served recipients makes the next
         // rollout see the rest as newly joined and try again.
-        let key_b64 = MEDIA_KEY_BASE64.encode(&outbound_key_to_use.key);
+        let key_b64 = MEDIA_KEY_BASE64.encode(outbound_key_to_use.key.expose_secret());
         let served = self
             .send_key_to_participants(&key_b64, outbound_key_to_use.key_index, &to_distribute_to)
             .await;
@@ -1491,7 +1492,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
 
         let served = self
             .deliver_key(
-                &MEDIA_KEY_BASE64.encode(&key),
+                &MEDIA_KEY_BASE64.encode(key.expose_secret()),
                 owed.key_index,
                 std::slice::from_ref(&owed.target),
             )
@@ -1532,7 +1533,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
     /// Not always the one in `outbound_key`: a rotation is stored there as soon as
     /// it is made, but MSC4143 has us go on using its predecessor until
     /// `delayBeforeUse` has elapsed.
-    fn key_in_use(&self, now: u64) -> Option<(u8, Vec<u8>)> {
+    fn key_in_use(&self, now: u64) -> Option<(u8, SecretSlice<u8>)> {
         if let Some(superseded) = self.superseded_key.read().unwrap().as_ref()
             && now < superseded.in_use_until_ms
         {
@@ -1940,9 +1941,11 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             return Ok(());
         }
 
-        let key_bytes = MEDIA_KEY_BASE64.decode(&received.key_b64).map_err(|e| {
-            CommandError::SerializationError(format!("Failed to decode key: {}", e))
-        })?;
+        let key_bytes = MEDIA_KEY_BASE64
+            .decode(received.key_b64.expose_secret())
+            .map_err(|e| {
+                CommandError::SerializationError(format!("Failed to decode key: {}", e))
+            })?;
 
         // Only a room-state key can be short here: an MSC room's parser drops
         // one under 32 bytes (R16), while Element Call's room-state keys were
@@ -1957,7 +1960,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         }
 
         let inbound_key = InboundEncryptionKey {
-            key: key_bytes,
+            key: key_bytes.into(),
             key_index: received.key_index,
             // `verify_origin` passed, so the origin is `Encrypted` and names one.
             sender: received
@@ -2088,7 +2091,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
                 .iter_mut()
                 .find(|existing| existing.key_index == key.key_index)
             {
-                Some(existing) if existing.key == key.key => {
+                Some(existing) if existing.key.expose_secret() == key.key.expose_secret() => {
                     log::trace!(
                         "[{}/{}] key index {} for member {} is already held; not re-importing it",
                         self.room_id,
@@ -2281,7 +2284,7 @@ mod tests {
             },
             room_id: ROOM_ID.to_string(),
             member_id: "bob-device456-uuid".to_string(),
-            key_b64: general_purpose::STANDARD.encode(key),
+            key_b64: general_purpose::STANDARD.encode(key).into(),
             key_index: index,
         }
     }
@@ -2372,7 +2375,11 @@ mod tests {
         // Replayed keys are already in use by peers; delaying them again would
         // only stall media that could be decrypted now.
         assert!(signals.iter().all(|signal| signal.use_after_ms == 0));
-        assert!(signals.iter().any(|signal| signal.key == vec![7u8; 32]));
+        assert!(
+            signals
+                .iter()
+                .any(|signal| signal.key.expose_secret() == [7u8; 32])
+        );
     }
 
     /// Builds a manager whose memberships come from a list a test can mutate,
@@ -3246,7 +3253,7 @@ mod tests {
 
         let key = outbound_key.unwrap();
         assert_eq!(key.key_index, 0);
-        assert_eq!(key.key.len(), 32);
+        assert_eq!(key.key.expose_secret().len(), 32);
         assert!(key.creation_ts > 0);
     }
 
@@ -3327,7 +3334,7 @@ mod tests {
             manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].key_index, 0);
-        assert_eq!(keys[0].key, vec![1u8; 32]);
+        assert_eq!(keys[0].key.expose_secret(), [1u8; 32]);
     }
 
     /// A peer rekeying an index we already hold must win: their newer key is what
@@ -3369,7 +3376,11 @@ mod tests {
             manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(keys.len(), 1, "an index should not accumulate keys");
         assert_eq!(keys[0].key_index, 1);
-        assert_eq!(keys[0].key, vec![2u8; 32], "the rekey should have won");
+        assert_eq!(
+            keys[0].key.expose_secret(),
+            [2u8; 32],
+            "the rekey should have won"
+        );
     }
 
     /// Helper: a manager with Bob joined, using the default (strict) config.
@@ -3726,8 +3737,8 @@ mod tests {
             manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(bobs.len(), 1, "bob's key is held under bob");
         assert_eq!(
-            bobs[0].key,
-            vec![1u8; 32],
+            bobs[0].key.expose_secret(),
+            [1u8; 32],
             "and was not replaced by mallory's"
         );
         let mallorys = manager.get_inbound_keys(&MemberRef::new(
@@ -3735,7 +3746,7 @@ mod tests {
             "bob-device456-uuid",
         ));
         assert_eq!(mallorys.len(), 1, "mallory's key is held under mallory");
-        assert_eq!(mallorys[0].key, vec![2u8; 32]);
+        assert_eq!(mallorys[0].key.expose_secret(), [2u8; 32]);
         assert!(
             handler.discarded.lock().unwrap().is_empty(),
             "both keys match the membership their sender published"
@@ -3794,7 +3805,7 @@ mod tests {
         let bobs =
             manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(bobs.len(), 1);
-        assert_eq!(bobs[0].key, vec![1u8; 32]);
+        assert_eq!(bobs[0].key.expose_secret(), [1u8; 32]);
     }
 
     /// With Mallory listed first under Bob's id, our key still reaches Bob's
@@ -3877,7 +3888,7 @@ mod tests {
         let bobs =
             manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(bobs.len(), 1);
-        assert_eq!(bobs[0].key, vec![1u8; 32]);
+        assert_eq!(bobs[0].key.expose_secret(), [1u8; 32]);
     }
 
     /// A key arriving before its member event is held, then verified once the
@@ -3924,7 +3935,7 @@ mod tests {
         let keys =
             manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(keys.len(), 1, "only the genuine key should survive");
-        assert_eq!(keys[0].key, vec![1u8; 32]);
+        assert_eq!(keys[0].key.expose_secret(), [1u8; 32]);
     }
 
     /// A discarded key must not occupy its (member, index) slot in the
@@ -3949,7 +3960,7 @@ mod tests {
         let keys =
             manager.get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-device456-uuid"));
         assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].key, vec![1u8; 32]);
+        assert_eq!(keys[0].key.expose_secret(), [1u8; 32]);
     }
 
     /// The to-device payload states its encoding in `format`, which MSC4143

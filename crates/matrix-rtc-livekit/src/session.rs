@@ -13,6 +13,7 @@
 //! off (see [`crate::connect_e2ee`]).
 
 use livekit::{Room, RoomEvent, RoomOptions};
+use matrix_rtc_core::ExposeSecret;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{Error, SfuToken};
@@ -45,7 +46,7 @@ impl LiveKitSession {
         token: &SfuToken,
         options: RoomOptions,
     ) -> Result<LiveKitConnection, Error> {
-        let (room, events) = Room::connect(&token.url, &token.jwt, options).await?;
+        let (room, events) = Room::connect(&token.url, token.jwt.expose_secret(), options).await?;
         Ok(LiveKitConnection {
             session: LiveKitSession { room },
             events,

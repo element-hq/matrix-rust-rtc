@@ -452,6 +452,9 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// Held by every test that installs the process-wide logger.
+    static GLOBAL_LOGGER: Mutex<()> = Mutex::new(());
+
     #[derive(Default)]
     struct CollectingSink {
         records: Mutex<Vec<RtcLogRecord>>,
@@ -549,6 +552,9 @@ mod tests {
     /// process-wide, so splitting this up would make the cases race.
     #[test]
     fn the_installed_logger_filters_and_delivers_to_the_host_sink() {
+        let _logger = GLOBAL_LOGGER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let sink = Arc::new(CollectingSink::default());
 
         setup_logging(
@@ -603,5 +609,128 @@ mod tests {
 
         // Detaching the sink must not fail or panic.
         setup_logging(config(RtcLogLevel::Error, ""), None).unwrap();
+    }
+
+    /// The forms a key could take in a log line.
+    fn printed_forms(key: &[u8]) -> Vec<String> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+
+        let debug = format!("{:?}", &key[..8]);
+        vec![
+            STANDARD_NO_PAD.encode(key),
+            STANDARD.encode(key),
+            key.iter().map(|byte| format!("{byte:02x}")).collect(),
+            debug.trim_end_matches(']').to_owned(),
+        ]
+    }
+
+    /// A key exchange through the core and the FFI backend, logged at `trace`
+    /// for every target, puts no media key in what the host's sink receives.
+    #[test]
+    fn no_media_key_reaches_the_host_log_sink() {
+        use base64::Engine as _;
+        use matrix_rtc_core::{
+            EncryptionManager, EventOrigin, ExposeSecret, JoinedMembership, KeyOrigin, MemberRef,
+            ReceivedEncryptionKey,
+        };
+
+        use crate::backend::test_support::MockHost;
+
+        let _logger = GLOBAL_LOGGER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sink = Arc::new(CollectingSink::default());
+        setup_logging(config(RtcLogLevel::Trace, ""), Some(sink.clone())).unwrap();
+
+        let bob = JoinedMembership {
+            room_id: "!room:example.org".to_owned(),
+            slot_id: "m.call#room".to_owned(),
+            sender: "@bob:example.org".to_owned(),
+            origin: EventOrigin::encrypted(Some("BOBDEVICE".to_owned())),
+            sticky_key: "bob-member".to_owned(),
+            member_id: "bob-member".to_owned(),
+            membership_event_id: None,
+            membership_ts: None,
+            origin_server_ts: None,
+            application: "m.call".into(),
+            transports: Vec::new(),
+            can_subscribe: Vec::new(),
+        };
+        let host = MockHost::new();
+        let manager = EncryptionManager::new(
+            Arc::new(crate::FfiBackend::new(host.clone())),
+            "@alice:example.org".to_owned(),
+            "ALICEDEVICE".to_owned(),
+            "alice-member".to_owned(),
+            "!room:example.org".to_owned(),
+            "m.call#room".to_owned(),
+            move || vec![bob.clone()],
+        );
+        let bobs_key: Vec<u8> = (0u8..32)
+            .map(|n| n.wrapping_mul(37).wrapping_add(11))
+            .collect();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                manager.join().await.unwrap();
+                manager.on_memberships_update().await.unwrap();
+                manager
+                    .receive_key(ReceivedEncryptionKey {
+                        origin: KeyOrigin::Encrypted {
+                            sender_user_id: "@bob:example.org".to_owned(),
+                            sender_device_id: Some("BOBDEVICE".to_owned()),
+                            sender_is_confirmed: true,
+                        },
+                        room_id: "!room:example.org".to_owned(),
+                        member_id: "bob-member".to_owned(),
+                        key_b64: base64::engine::general_purpose::STANDARD_NO_PAD
+                            .encode(&bobs_key)
+                            .into(),
+                        key_index: 0,
+                    })
+                    .await
+                    .unwrap();
+            });
+
+        assert_eq!(
+            host.to_device.lock().unwrap().len(),
+            1,
+            "our key was sent to bob"
+        );
+        assert_eq!(
+            manager
+                .get_inbound_keys(&MemberRef::new("@bob:example.org", "bob-member"))
+                .len(),
+            1,
+            "bob's key was taken"
+        );
+        let ours = manager
+            .get_outbound_key()
+            .unwrap()
+            .key
+            .expose_secret()
+            .to_vec();
+
+        log::info!(target: "matrix_rtc_ffi::test", "end of the key exchange");
+        let messages = wait_for(&sink, "end of the key exchange");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("sending key index 0")),
+            "the exchange was logged at all"
+        );
+        for key in [&ours, &bobs_key] {
+            for form in printed_forms(key) {
+                let leaked: Vec<&String> = messages
+                    .iter()
+                    .filter(|message| message.contains(&form))
+                    .collect();
+                assert!(leaked.is_empty(), "a media key reached the log: {leaked:?}");
+            }
+        }
     }
 }

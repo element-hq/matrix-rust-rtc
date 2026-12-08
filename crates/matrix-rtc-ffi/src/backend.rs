@@ -199,12 +199,23 @@ pub struct FfiToDeviceDelivery {
 
 /// A Matrix OpenID token, as returned by
 /// `POST /_matrix/client/v3/user/{userId}/openid/request_token`.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct FfiOpenIdToken {
     pub access_token: String,
     pub token_type: String,
     pub matrix_server_name: String,
     pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for FfiOpenIdToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiOpenIdToken")
+            .field("access_token", &"[REDACTED]")
+            .field("token_type", &self.token_type)
+            .field("matrix_server_name", &self.matrix_server_name)
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
 }
 
 /// An MSC4195 LiveKit token request to the homeserver:
@@ -730,7 +741,7 @@ impl CoreBackend for FfiBackend {
             .await
             .map_err(FfiBackendError::into_backend_error)?;
         Ok(OpenIdToken {
-            access_token: token.access_token,
+            access_token: token.access_token.into(),
             token_type: token.token_type,
             matrix_server_name: token.matrix_server_name,
             expires_in: token.expires_in_secs,
@@ -1169,5 +1180,18 @@ mod tests {
             "an exception the host did not describe is transient"
         );
         assert!(reason.contains("java.io.IOException: boom"), "{reason}");
+    }
+
+    #[test]
+    fn an_openid_token_does_not_print_its_access_token() {
+        let token = FfiOpenIdToken {
+            access_token: "s3cr3t-access-token".to_owned(),
+            token_type: "Bearer".to_owned(),
+            matrix_server_name: "example.org".to_owned(),
+            expires_in_secs: 3600,
+        };
+        let printed = format!("{token:?}");
+        assert!(!printed.contains("s3cr3t-access-token"), "{printed}");
+        assert!(printed.contains("example.org"), "{printed}");
     }
 }

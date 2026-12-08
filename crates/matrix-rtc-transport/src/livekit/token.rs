@@ -22,13 +22,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use matrix_rtc_core::OpenIdToken;
+use matrix_rtc_core::{OpenIdToken, SecretString};
 
 /// A token to connect with: the JWT and the SFU URL it is for.
 #[derive(Clone, Debug, Deserialize)]
 pub struct SfuToken {
     /// JWT to authenticate with the LiveKit SFU.
-    pub jwt: String,
+    pub jwt: SecretString,
     /// WebSocket URL of the LiveKit SFU to connect to for this slot.
     pub url: String,
 }
@@ -105,11 +105,13 @@ pub fn parse_sfu_token(status: u16, body: &str) -> Result<SfuToken, TokenService
 
 #[cfg(test)]
 mod tests {
+    use matrix_rtc_core::ExposeSecret;
+
     use super::*;
 
     fn sample_token() -> OpenIdToken {
         OpenIdToken {
-            access_token: "FPkexLLvKbAHKclQhpvgfWxx".to_owned(),
+            access_token: "FPkexLLvKbAHKclQhpvgfWxx".into(),
             token_type: "Bearer".to_owned(),
             matrix_server_name: "matrix.example.com".to_owned(),
             expires_in: 3600,
@@ -123,7 +125,7 @@ mod tests {
             r#"{"jwt": "thejwt", "url": "wss://matrix-rtc.example.com/livekit/sfu"}"#,
         )
         .unwrap();
-        assert_eq!(token.jwt, "thejwt");
+        assert_eq!(token.jwt.expose_secret(), "thejwt");
         assert_eq!(token.url, "wss://matrix-rtc.example.com/livekit/sfu");
     }
 
@@ -168,7 +170,7 @@ mod tests {
     fn the_legacy_response_is_the_same_shape() {
         let token =
             parse_sfu_token(200, r#"{"jwt": "thejwt", "url": "wss://sfu.example.com"}"#).unwrap();
-        assert_eq!(token.jwt, "thejwt");
+        assert_eq!(token.jwt.expose_secret(), "thejwt");
     }
 
     #[test]

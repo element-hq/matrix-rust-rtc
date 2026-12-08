@@ -127,7 +127,7 @@ pub(crate) async fn acquire_token(
                     }
                 })?;
             Ok(SfuToken {
-                jwt,
+                jwt: jwt.into(),
                 url: url.clone(),
             })
         }

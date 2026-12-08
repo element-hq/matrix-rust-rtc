@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -166,10 +167,20 @@ impl BackendError {
 /// object verbatim; the library never inspects the fields.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpenIdToken {
-    pub access_token: String,
+    #[serde(serialize_with = "serialize_secret")]
+    pub access_token: SecretString,
     pub token_type: String,
     pub matrix_server_name: String,
     pub expires_in: u64,
+}
+
+/// Writes a secret out, for the one place one is sent: the authorisation
+/// service that receives an [`OpenIdToken`].
+fn serialize_secret<S: serde::Serializer>(
+    secret: &SecretString,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(secret.expose_secret())
 }
 
 /// The body of an MSC4195 LiveKit token request to the homeserver:
@@ -1201,7 +1212,7 @@ impl MatrixBackend for MockBackend {
 
     async fn openid_token(&self) -> Result<OpenIdToken, BackendError> {
         Ok(OpenIdToken {
-            access_token: "mock-openid-token".to_owned(),
+            access_token: "mock-openid-token".into(),
             token_type: "Bearer".to_owned(),
             matrix_server_name: "example.org".to_owned(),
             expires_in: 3600,
