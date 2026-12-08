@@ -12,6 +12,10 @@ log only.
 
 - `EncryptionManager::get_inbound_keys` and `OutdatedKeyFilter` take a `MemberRef` (sender and member id) instead of a member id.
 
+### Added
+
+- `RtcClient.open_room` returns the room before it seeds, with `RtcRoom.wait_until_seeded`, so a host whose bindings cannot cancel a call (Swift) can give up on a room that never seeds by shutting it down; until then the room refuses joins and reads.
+
 ### Fixed
 
 - A room member publishing a membership under another member's id can no longer get that member's media keys discarded or replaced.
