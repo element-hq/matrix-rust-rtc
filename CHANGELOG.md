@@ -16,6 +16,7 @@ log only.
 
 - A room member publishing a membership under another member's id can no longer get that member's media keys discarded or replaced.
 - The FFI backend no longer writes media keys to the trace log when it sends them.
+- Media keys waiting for their member event are capped per sender and in total, so keys naming unknown members can no longer grow memory without bound.
 
 ## v0.6.1 - 2026-12-01
 

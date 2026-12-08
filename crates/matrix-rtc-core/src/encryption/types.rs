@@ -11,6 +11,9 @@
 //! in Matrix RTC sessions as specified in MSC4143.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
+
+use lru::LruCache;
 
 /// Unique identifier for a participant's device in an RTC session.
 ///
@@ -195,6 +198,83 @@ pub struct ReceivedEncryptionKey {
 pub(crate) struct PendingInboundKey {
     pub key: InboundEncryptionKey,
     pub origin: KeyOrigin,
+}
+
+/// Most keys held for one sender while their member events are unknown.
+pub(crate) const PENDING_KEYS_PER_SENDER: usize = 8;
+/// Most senders whose keys are held.
+pub(crate) const PENDING_KEY_SENDERS: usize = 512;
+
+/// Keys waiting for their member event, bounded.
+///
+/// Anyone who can open an Olm session with us can send keys naming members we
+/// have never seen. Each sender gets its own LRU, so one sender's flood only
+/// evicts its own keys, and the senders are themselves an LRU, so the least
+/// recently active one goes when a new one arrives with the table full.
+#[derive(Debug)]
+pub(crate) struct PendingKeys {
+    by_sender: LruCache<String, LruCache<(String, u8), PendingInboundKey>>,
+}
+
+impl Default for PendingKeys {
+    fn default() -> Self {
+        Self {
+            by_sender: LruCache::new(capacity(PENDING_KEY_SENDERS)),
+        }
+    }
+}
+
+fn capacity(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).expect("a pending-key capacity is not zero")
+}
+
+impl PendingKeys {
+    pub fn is_empty(&self) -> bool {
+        self.by_sender.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_sender.iter().map(|(_, keys)| keys.len()).sum()
+    }
+
+    /// Every held key, oldest sender first and each sender's oldest first.
+    pub fn take(&mut self) -> Vec<PendingInboundKey> {
+        let mut taken = Vec::new();
+        while let Some((_, mut keys)) = self.by_sender.pop_lru() {
+            while let Some((_, pending)) = keys.pop_lru() {
+                taken.push(pending);
+            }
+        }
+        taken
+    }
+
+    pub fn clear(&mut self) {
+        self.by_sender.clear();
+    }
+
+    /// Holds `pending`, returning whether another key was evicted for it.
+    ///
+    /// A key for a member and index already held replaces it if it is at least
+    /// as recent, and is dropped otherwise.
+    pub fn insert(&mut self, pending: PendingInboundKey) -> bool {
+        let sender = pending.key.sender.clone();
+        let slot = (pending.key.member_id.clone(), pending.key.key_index);
+        let evicts_sender =
+            !self.by_sender.contains(&sender) && self.by_sender.len() == PENDING_KEY_SENDERS;
+        let keys = self
+            .by_sender
+            .get_or_insert_mut(sender, || LruCache::new(capacity(PENDING_KEYS_PER_SENDER)));
+        if keys
+            .peek(&slot)
+            .is_some_and(|held| held.key.creation_ts > pending.key.creation_ts)
+        {
+            return false;
+        }
+        let evicts_key = keys
+            .push(slot.clone(), pending)
+            .is_some_and(|(evicted, _)| evicted != slot);
+        evicts_sender || evicts_key
+    }
 }
 
 /// An inbound encryption key received from another participant.
@@ -549,5 +629,78 @@ mod tests {
         // Cleanup at ts=3000 - should keep key (only 500ms old)
         filter.cleanup(3000);
         assert!(!filter.buffer.is_empty());
+    }
+
+    fn pending(sender: &str, member_id: &str, key_index: u8, at: u64) -> PendingInboundKey {
+        PendingInboundKey {
+            key: InboundEncryptionKey {
+                key: vec![key_index; 32],
+                key_index,
+                sender: sender.to_owned(),
+                member_id: member_id.to_owned(),
+                creation_ts: at,
+            },
+            origin: KeyOrigin::Encrypted {
+                sender_user_id: sender.to_owned(),
+                sender_device_id: Some("DEVICE".to_owned()),
+                sender_is_confirmed: true,
+            },
+        }
+    }
+
+    fn members(keys: &mut PendingKeys) -> Vec<(String, String)> {
+        keys.take()
+            .into_iter()
+            .map(|held| (held.key.sender, held.key.member_id))
+            .collect()
+    }
+
+    #[test]
+    fn one_sender_flooding_pending_keys_evicts_only_its_own() {
+        let mut keys = PendingKeys::default();
+        keys.insert(pending("@bob:x", "bob", 0, 0));
+        for n in 0..PENDING_KEYS_PER_SENDER as u64 * 4 {
+            keys.insert(pending("@mallory:x", &format!("m{n}"), 0, 1 + n));
+        }
+
+        let held = members(&mut keys);
+        assert_eq!(held.len(), PENDING_KEYS_PER_SENDER + 1);
+        assert!(held.contains(&("@bob:x".to_owned(), "bob".to_owned())));
+        let newest = format!("m{}", PENDING_KEYS_PER_SENDER as u64 * 4 - 1);
+        assert!(
+            held.contains(&("@mallory:x".to_owned(), newest)),
+            "the sender's oldest go first"
+        );
+    }
+
+    #[test]
+    fn the_least_recent_sender_goes_when_the_table_is_full() {
+        let mut keys = PendingKeys::default();
+        for n in 0..PENDING_KEY_SENDERS as u64 + 1 {
+            assert_eq!(
+                keys.insert(pending(&format!("@u{n}:x"), "id", 0, n)),
+                n == PENDING_KEY_SENDERS as u64,
+            );
+        }
+
+        let held = members(&mut keys);
+        assert_eq!(held.len(), PENDING_KEY_SENDERS);
+        assert!(!held.contains(&("@u0:x".to_owned(), "id".to_owned())));
+    }
+
+    #[test]
+    fn a_pending_key_for_the_same_member_and_index_is_replaced_only_by_a_newer_one() {
+        let mut keys = PendingKeys::default();
+        keys.insert(pending("@bob:x", "bob", 0, 10));
+        assert!(!keys.insert(pending("@bob:x", "bob", 0, 5)));
+        keys.insert(pending("@bob:x", "bob", 1, 10));
+
+        let mut held = keys.take();
+        assert_eq!(held.len(), 2, "one per member and index");
+        held.sort_by_key(|held| held.key.key_index);
+        assert_eq!(
+            held[0].key.creation_ts, 10,
+            "the older key did not replace it"
+        );
     }
 }
