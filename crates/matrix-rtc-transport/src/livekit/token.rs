@@ -19,6 +19,10 @@
 //! the wire format has exactly one owner. Obtaining the OpenID token itself is
 //! a Client-Server API concern: the host supplies one through its
 //! `MatrixBackend::openid_token` (`matrix-rtc-core`).
+//!
+//! A `livekit_service_url` comes from a peer's membership, and the request
+//! carries our OpenID token, so it is only built for an `https` service, or an
+//! `http` one on a loopback host: the same rule as a browser's secure context.
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +49,10 @@ pub enum TokenServiceError {
     /// A 2xx response whose body is not the `{jwt, url}` shape.
     #[error("LiveKit authorisation service response did not decode: {0}")]
     Decode(#[from] serde_json::Error),
+    /// The service URL is not `https`, nor `http` on a loopback host, so our
+    /// OpenID token is not sent to it.
+    #[error("refusing LiveKit authorisation service {0}: not https")]
+    InsecureServiceUrl(String),
 }
 
 /// JSON body of a pre-MSC4195 `POST /sfu/get` request.
@@ -75,12 +83,20 @@ struct LegacyGetTokenRequest<'a> {
 /// and succeeding through the other flow produces a session in which nothing
 /// decrypts and nobody sees us. A subscription only receives, so it may fall
 /// back from `get_token` to this (spec 049 R13).
+///
+/// Fails with [`TokenServiceError::InsecureServiceUrl`] for a service that is
+/// not `https`, nor `http` on a loopback host.
 pub fn legacy_token_request(
     livekit_service_url: &str,
     room: &str,
     device_id: &str,
     openid_token: &OpenIdToken,
-) -> (String, serde_json::Value) {
+) -> Result<(String, serde_json::Value), TokenServiceError> {
+    if !is_secure_service_url(livekit_service_url) {
+        return Err(TokenServiceError::InsecureServiceUrl(
+            livekit_service_url.to_owned(),
+        ));
+    }
     let endpoint = format!("{}/sfu/get", livekit_service_url.trim_end_matches('/'));
     let body = serde_json::to_value(LegacyGetTokenRequest {
         room,
@@ -88,7 +104,24 @@ pub fn legacy_token_request(
         device_id,
     })
     .expect("token request bodies are plain structs of strings");
-    (endpoint, body)
+    Ok((endpoint, body))
+}
+
+/// Whether a service URL may receive our OpenID token.
+fn is_secure_service_url(service_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(service_url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 /// Decode a token endpoint's raw response into an [`SfuToken`].
@@ -140,7 +173,8 @@ mod tests {
             "!tDLCaLXijNtYcJZEey:example.com",
             "DEVICEID",
             &token,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             endpoint,
@@ -182,6 +216,37 @@ mod tests {
                 assert_eq!(body, "no dice");
             }
             other => panic!("expected Rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn our_openid_token_only_goes_to_a_secure_service() {
+        let token = sample_token();
+        let request = |url: &str| legacy_token_request(url, "!room:example.com", "DEVICE", &token);
+
+        for allowed in [
+            "https://matrix-rtc.example.com/livekit/jwt",
+            "http://localhost:6080",
+            "http://127.0.0.1:6080/",
+            "http://[::1]:6080",
+        ] {
+            assert!(request(allowed).is_ok(), "{allowed} is allowed");
+        }
+        for refused in [
+            "http://matrix-rtc.example.com/livekit/jwt",
+            "http://192.168.1.10:6080",
+            "http://localhost.evil.example",
+            "ftp://matrix-rtc.example.com",
+            "matrix-rtc.example.com/livekit/jwt",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    request(refused),
+                    Err(TokenServiceError::InsecureServiceUrl(_))
+                ),
+                "{refused} is refused"
+            );
         }
     }
 

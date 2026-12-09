@@ -407,7 +407,8 @@ impl JsConnector {
         // legacy generation announces on a focus; the two must agree or the
         // clients land in different LiveKit rooms.
         let (url, body) =
-            legacy_token_request(&service_url, &ctx.room_id, &ctx.member.device_id, &openid);
+            legacy_token_request(&service_url, &ctx.room_id, &ctx.member.device_id, &openid)
+                .map_err(|error| TransportError::Refused(error.to_string()))?;
 
         // The JSON-compatible serializer, so the body reaches the delegate as
         // a plain object — the default turns serde maps into ES `Map`s, which
