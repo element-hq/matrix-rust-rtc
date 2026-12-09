@@ -250,6 +250,58 @@ export interface StabilityConfigIn {
     key_grace_ms?: number;
 }
 
+/** What a tile draws: a person (their camera, and their microphone state), or a screen they share. */
+export type RtcTileKind = "person" | "screen_share";
+
+/** One tile's identity, stable while the tile is in the call. */
+export interface RtcTileId {
+    member_id: string;
+    kind: RtcTileKind;
+}
+
+/** A tile's place in the order: enough to place it and draw it as an avatar with a name, for every tile. */
+export interface RtcTileRef {
+    id: RtcTileId;
+    user_id: string;
+    /** Sorts above everything else: a screen share. */
+    hero: boolean;
+}
+
+/** One tile's full record, for the tiles in the detail window and for our own. */
+export interface RtcCallTile {
+    member_id: string;
+    kind: RtcTileKind;
+    user_id: string;
+    device_id: string | null;
+    hero: boolean;
+    /** The tile's own stream is present and unmuted. */
+    has_video: boolean;
+    /** The member's microphone is absent or muted. */
+    microphone_muted: boolean;
+    /** Speaking now, not damped: the speaking ring. The order is damped, this flag is not. */
+    speaking: boolean;
+    hand_raised_at_ms: number | null;
+    hand_raised_position: number | null;
+    joined_at_ms: number | null;
+    /** Draw the avatar over a remote tile that is not `connected`, or is `unable_to_decrypt`. */
+    connection: RtcConnectionState;
+    unable_to_decrypt: RtcUnableToDecrypt | null;
+    /** The livekit-js identities of the member, to find the tile's track by: as on `RtcParticipant`. */
+    rtc_identities: string[];
+}
+
+/** The remote tiles: all of them in rank order, and full records for the detail window. Join `detail` to `order` by id, never by index. */
+export interface RtcTileRoster {
+    order: RtcTileRef[];
+    detail: RtcCallTile[];
+}
+
+/** Our own tile, beside the roster and never in it, and whether a screen share of ours is up and unmuted. */
+export interface RtcLocalState {
+    tile: RtcCallTile;
+    is_screen_sharing: boolean;
+}
+
 /** The object driving livekit-js for `connectMedia`. */
 export interface MediaDelegate {
     /** POST `body` as JSON to `url`; resolve with the HTTP status and raw response text. */
@@ -262,6 +314,10 @@ export interface MediaDelegate {
     setLocalKeyIndex?(index: number): void;
     /** The push half: the roster after each change. */
     onParticipants?(roster: RtcParticipant[]): void;
+    /** The tile roster: as it is first, then after each change. What a host draws, in order. */
+    onRoster?(roster: RtcTileRoster): void;
+    /** Our own tile: as it is first (`null` until our membership is on the roster), then after each change. */
+    onLocalState?(state: RtcLocalState | null): void;
     /** The push half: the unified call event stream. */
     onEvent?(event: RtcCallEvent): void;
     /** The call's status: as it is first, then each change, last the end. */

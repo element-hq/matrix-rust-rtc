@@ -15,6 +15,7 @@ log only.
 
 ### Added
 
+- The wasm bindings expose the tile roster as the FFI does: `onRoster` and `onLocalState` on the media delegate, and `roster()`, `localState()`, `setDetailWindow()` and `setRankingThreshold()` on `WasmMediaSession`, each tile carrying the livekit-js identities its tracks are found by.
 - `RtcClient.open_room` returns the room before it seeds, with `RtcRoom.wait_until_seeded`, so a host whose bindings cannot cancel a call (Swift) can give up on a room that never seeds by shutting it down; until then the room refuses joins and reads.
 
 ### Fixed

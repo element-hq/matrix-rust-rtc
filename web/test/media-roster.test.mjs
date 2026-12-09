@@ -37,6 +37,8 @@ function fakeDelegate() {
     localKeyIndexes: [],
     events: [],
     rosters: [],
+    tileRosters: [],
+    localStates: [],
     closed: 0,
   };
   const delegate = {
@@ -69,6 +71,12 @@ function fakeDelegate() {
     },
     onParticipants: (roster) => {
       log.rosters.push(roster);
+    },
+    onRoster: (roster) => {
+      log.tileRosters.push(roster);
+    },
+    onLocalState: (state) => {
+      log.localStates.push(state);
     },
   };
   return { delegate, log };
@@ -207,6 +215,42 @@ describe('web media roster over a fake transport delegate', () => {
     });
     expect(streamEvents[1].type).toBe('stream_muted');
     expect(log.rosters.length).toBeGreaterThan(0);
+
+    // The tile roster: the remote tiles in rank order, full records for all
+    // of them until a window is declared, our own tile beside it.
+    const tiles = await waitFor(() => {
+      const current = session.roster();
+      return current.order.length === 2 ? current : null;
+    }, 'two remote tiles');
+    expect(tiles.order.map((tile) => tile.id.kind)).toEqual(['person', 'person']);
+    expect(tiles.order.map((tile) => tile.id.member_id).sort()).toEqual(['far-member-1', 'peer-member-1']);
+    expect(tiles.detail.map((tile) => tile.member_id)).toEqual(tiles.order.map((tile) => tile.id.member_id));
+    const peerTile = tiles.detail.find((tile) => tile.member_id === 'peer-member-1');
+    expect(peerTile).toMatchObject({
+      user_id: '@peer:example.org',
+      hero: false,
+      has_video: false,
+      connection: 'connected',
+      rtc_identities: peer.rtc_identities,
+    });
+    expect(peerTile.unable_to_decrypt ?? null).toBe(null);
+    const local = await waitFor(() => session.localState(), 'our own tile');
+    expect(local.tile).toMatchObject({ member_id: memberId, kind: 'person', rtc_identities: [me.rtc_identity] });
+    expect(local.is_screen_sharing).toBe(false);
+    // Pushed too, first as it was.
+    await waitFor(() => log.tileRosters.some((roster) => roster.order.length === 2), 'onRoster');
+    await waitFor(() => log.localStates.some((state) => state !== null), 'onLocalState');
+
+    // A window of one: the order stays whole, one record, plus `also`.
+    const [first, second] = tiles.order;
+    session.setDetailWindow(0, 1);
+    await waitFor(() => session.roster().detail.length === 1, 'a one-tile window');
+    expect(session.roster().order).toHaveLength(2);
+    expect(session.roster().detail[0].member_id).toBe(first.id.member_id);
+    session.setDetailWindow(0, 1, [second.id]);
+    await waitFor(() => session.roster().detail.length === 2, 'the window plus `also`');
+    expect(() => session.setDetailWindow(0, 1, [{ member_id: 'x', kind: 'nonsense' }])).toThrow(/invalid tile ids/);
+    session.setRankingThreshold(4);
 
     // A transport-level leave is diagnostics, never roster truth.
     sink.remoteLeft(peer.rtc_identity);
