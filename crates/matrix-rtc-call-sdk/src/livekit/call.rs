@@ -127,11 +127,10 @@ pub struct LiveKitCallOptions {
     /// How long the homeserver keeps our membership in the sticky map. `None`
     /// keeps the core's default of an hour.
     ///
-    /// This is what governs how long a **crashed** client lingers as a ghost.
-    /// The dead man's switch does not help there: its delayed leave is a plain
-    /// event, so it never replaces the sticky entry, and the membership stands
-    /// until this elapses. A tool that expects to be killed — a load generator,
-    /// a test — wants it short.
+    /// A **crashed** client is cleared by the dead man's switch once its
+    /// keep-alive lapses; this only bounds it on a homeserver without delayed
+    /// events, where the membership stands until it elapses. A tool that
+    /// expects to be killed — a load generator, a test — may want it short.
     ///
     /// Not free: the keep-alive re-sends the membership once a third of it has
     /// passed, so halving this doubles that signalling rate. Keep it well

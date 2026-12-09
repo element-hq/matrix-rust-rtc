@@ -19,6 +19,7 @@ log only.
 
 ### Fixed
 
+- The matrix-rust-sdk backend sends the sticky delayed leave, so a crashed client's membership ends when its keep-alive lapses instead of after its membership lifetime.
 - A room member publishing a membership under another member's id can no longer get that member's media keys discarded or replaced.
 - The FFI backend no longer writes media keys to the trace log when it sends them.
 - Media keys waiting for their member event are capped per sender and in total, so keys naming unknown members can no longer grow memory without bound.
