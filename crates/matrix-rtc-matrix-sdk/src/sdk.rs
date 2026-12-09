@@ -376,7 +376,7 @@ impl MatrixBackend for SdkMatrixBackend {
         let raw = serde_json::value::to_raw_value(&content).map_err(local_error)?;
         // NOTE the argument order: `state_key` comes *before* `event_type`
         // here, unlike every other ruma send.
-        let request = delayed_state_event::unstable::Request::new_raw(
+        let request = delayed_state_event::msc4140::Request::new_raw(
             room_id,
             state_key,
             StateEventType::from(event_type),
@@ -418,7 +418,7 @@ impl MatrixBackend for SdkMatrixBackend {
         // MSC4140's "heartbeat ping": one request, never a moment with no
         // delayed leave armed.
         let request =
-            update_delayed_event::unstable_v1::Request::new(delay_id, UpdateAction::Restart);
+            update_delayed_event::msc4140_v1::Request::new(delay_id, UpdateAction::Restart);
         self.client
             .send(request)
             .with_request_config(rtc_request_config())
@@ -433,7 +433,7 @@ impl MatrixBackend for SdkMatrixBackend {
         delay_id: String,
     ) -> Result<(), CommandError> {
         let request =
-            update_delayed_event::unstable_v1::Request::new(delay_id, UpdateAction::Cancel);
+            update_delayed_event::msc4140_v1::Request::new(delay_id, UpdateAction::Cancel);
         self.client
             .send(request)
             .with_request_config(rtc_request_config())
@@ -738,7 +738,7 @@ impl MatrixBackend for SdkMatrixBackend {
     /// ruma 0.18 picks v1 itself once `org.matrix.msc4195.stable` is announced
     /// (spec 049 C4); it comes with the next matrix-sdk bump.
     async fn livekit_token(&self, request: &LiveKitTokenRequest) -> Result<String, BackendError> {
-        use ruma::api::client::rtc::livekit::get_token::v1 as get_token;
+        use ruma::api::client::rtc::livekit::get_token::msc4195 as get_token;
 
         let room_id = RoomId::parse(&request.room_id).map_err(|e| backend_error(e).permanent())?;
         let mut sdk_request = get_token::Request::new(

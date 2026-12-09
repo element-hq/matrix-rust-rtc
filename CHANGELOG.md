@@ -24,6 +24,7 @@ log only.
 - Media keys waiting for their member event are capped per sender and in total, so keys naming unknown members can no longer grow memory without bound.
 - `FfiOpenIdToken` no longer prints its access token in `Debug`.
 - Our OpenID token is only sent to an `https` LiveKit JWT service, or an `http` one on localhost: a peer advertising any other `livekit_service_url` is refused.
+- Dependencies are updated past 18 RustSec advisories, among them four in rustls and three in vodozemac, with matrix-rust-sdk moved to `matrix-sdk-ffi/20261117`.
 
 ## v0.6.1 - 2026-12-01
 

@@ -1,0 +1,37 @@
+# Copyright 2026 Element Creations Ltd.
+#
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
+# Please see LICENSE in the repository root for full details.
+
+# cargo-deny over the whole dependency graph (see .deny.toml): advisories,
+# licences, bans and sources. Nightly as well, since an advisory can be
+# published against a lock file nobody has touched.
+name: Dependencies
+
+on:
+  push:
+    branches: [main, develop]
+    paths: ['**/Cargo.toml', 'Cargo.lock', '.deny.toml', '.github/workflows/deny.yml']
+  pull_request:
+    branches: [main, develop]
+    paths: ['**/Cargo.toml', 'Cargo.lock', '.deny.toml', '.github/workflows/deny.yml']
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
