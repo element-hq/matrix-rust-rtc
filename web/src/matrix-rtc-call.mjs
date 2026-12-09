@@ -76,6 +76,14 @@ export class MatrixRtcCall {
     this.onParticipants = () => {};
     /** @type {(event: object) => void} */
     this.onEvent = () => {};
+    /** The tile roster (`RtcTileRoster`): as it is first, then after each change. */
+    this.onRoster = () => {};
+    /** Our own tile (`RtcLocalState | null`): as it is first, then after each change. */
+    this.onLocalState = () => {};
+    /** The call's status (`RtcCallStatus`): as it is first, then each change, last the end. */
+    this.onStatus = () => {};
+    /** What is interrupting the call (`RtcInterruptions`): as it is first, then each change. */
+    this.onInterruptions = () => {};
     /**
      * Invoked with each livekit-js `Room` when it is created, BEFORE it
      * connects: `TrackSubscribed` and friends can fire while `connect()` is
@@ -93,8 +101,9 @@ export class MatrixRtcCall {
    * The own focus is the one the join publishes on (none for a receive-only
    * call) and the account is the backend's.
    *
-   * @param {object} [config] - `{ format?, allow_livekit_get_token? }`; the
-   *   latter is temporary (spec 049), see `MediaSessionConfigIn`
+   * @param {object} [config] - `MediaSessionConfigIn`: `{ format?,
+   *   stability?, own_reconnect_budget_ms?, allow_livekit_get_token? }`, the
+   *   last temporary (spec 049)
    */
   async connect(config = {}) {
     if (this.session) throw new Error('already connected');
@@ -102,7 +111,12 @@ export class MatrixRtcCall {
     this.keyProvider = makePerParticipantKeyProvider(this.livekit);
 
     this.session = await this.call.connectMedia(
-      { format: config.format, allow_livekit_get_token: config.allow_livekit_get_token },
+      {
+        format: config.format,
+        stability: config.stability,
+        own_reconnect_budget_ms: config.own_reconnect_budget_ms,
+        allow_livekit_get_token: config.allow_livekit_get_token,
+      },
       this.delegate(),
     );
 
@@ -182,6 +196,10 @@ export class MatrixRtcCall {
       onParticipants: (roster) =>
         wrapper.onParticipants(wrapper.withLivekitParticipants(roster)),
       onEvent: (event) => wrapper.onEvent(event),
+      onRoster: (roster) => wrapper.onRoster(roster),
+      onLocalState: (state) => wrapper.onLocalState(state),
+      onStatus: (status) => wrapper.onStatus(status),
+      onInterruptions: (record) => wrapper.onInterruptions(record),
     };
   }
 

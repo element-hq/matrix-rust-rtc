@@ -324,9 +324,18 @@ describe('MatrixRtcCall over a mocked livekit-client', () => {
       fetchJson: () =>
         Promise.resolve({ status: 200, body: JSON.stringify({ jwt: 'the-jwt', url: OWN_FOCUS }) }),
     });
-    await call.connect();
+    const statuses = [];
+    const interruptions = [];
+    const rosters = [];
+    call.onStatus = (status) => statuses.push(status);
+    call.onInterruptions = (record) => interruptions.push(record);
+    call.onRoster = (roster) => rosters.push(roster);
+    await call.connect({ own_reconnect_budget_ms: 30_000 });
     await waitFor(() => call.ownRoom, 'the own room to be connected');
     const room = instances[0];
+    // The push half reaches the page, each first as it is.
+    await waitFor(() => statuses.length && interruptions.length && rosters.length, 'the pushes');
+    expect(interruptions[0].own_membership_lapsed).toBe(false);
     const peer = await waitFor(
       () => call.participants().find((p) => p.member_id === 'peer-member-1'),
       'the peer on the roster',
