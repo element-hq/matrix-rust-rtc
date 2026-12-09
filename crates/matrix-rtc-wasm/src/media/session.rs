@@ -8,7 +8,8 @@
 //! ([`WasmRtcCall`]).
 //!
 //! The wiring is `matrix_rtc_call_sdk::attach_media`'s, shared with the FFI;
-//! frames, publishing, and constraints stay in livekit-js.
+//! frames and publishing stay in livekit-js. Constraints are the core's, as
+//! on the FFI, and reach livekit-js through the room handle.
 //! The shared `CallEngine` still owns roster reconciliation and the
 //! multi-focus connection pool; its actor runs on the JS microtask queue.
 
@@ -25,12 +26,17 @@ use matrix_rtc_core::compat::MembershipFormat;
 use matrix_rtc_core::{IdentitySubject, JoinedMembership, RtcIdentity, RtcIdentityMapper};
 use matrix_rtc_transport::keys::MediaKeyHandler;
 use matrix_rtc_transport::livekit::identity_mapper;
-use matrix_rtc_transport::{FrameEncryptionState, TransportConnection as _};
+use matrix_rtc_transport::{
+    Dimensions, FrameEncryptionState, MediaConstraints, QualityLimit, TransportConnection as _,
+    VideoDetail,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use wasm_bindgen::prelude::*;
 
-use super::transport::{JsFrameKeyRing, JsMediaTransport, JsTransportConnection, stream_kind_str};
+use super::transport::{
+    JsFrameKeyRing, JsMediaTransport, JsTransportConnection, parse_stream_kind, stream_kind_str,
+};
 use crate::WasmRtcCall;
 use crate::status::{WasmCallStatus, WasmSignallingHealth};
 use matrix_rtc_call::CallStatus;
@@ -488,6 +494,46 @@ impl WasmMediaSession {
         Ok(())
     }
 
+    /// How one stream of one member is received: `{ enabled?, visible?,
+    /// detail? }`, each defaulting to receiving it all. `visible: false`
+    /// pauses it (subscribed, nothing sent, resumes at once); `enabled:
+    /// false` releases it; `detail` asks for the size it is drawn at
+    /// (`{ type: "dimensions", width, height }`, device pixels) or a quality
+    /// (`{ type: "quality", limit }`). Debounced, kept for the member's life,
+    /// and applied again whenever the stream appears, so it may be set before
+    /// it exists. Through the room handle's `applyConstraints`: a page whose
+    /// handle has none receives everything as before.
+    #[wasm_bindgen(js_name = setConstraints)]
+    pub fn set_constraints(
+        &self,
+        member_id: String,
+        #[wasm_bindgen(unchecked_param_type = "RtcStreamKind")] kind: String,
+        #[wasm_bindgen(unchecked_param_type = "MediaConstraintsIn")] constraints: JsValue,
+    ) -> Result<(), JsError> {
+        let kind = parse_stream_kind(&kind)
+            .ok_or_else(|| JsError::new(&format!("unknown stream kind {kind:?}")))?;
+        let constraints: WasmMediaConstraintsIn = serde_wasm_bindgen::from_value(constraints)
+            .map_err(|err| JsError::new(&format!("invalid constraints: {err}")))?;
+        self.engine
+            .set_constraints(member_id, kind, constraints.into());
+        Ok(())
+    }
+
+    /// Whether other members' video is received (055): `false` pauses every
+    /// remote camera and screen share, now and as they come, whatever their
+    /// own constraints say; audio is untouched. `true` returns each to its
+    /// own constraints. Through the room handle's `setReceiveVideo`.
+    #[wasm_bindgen(js_name = setReceiveVideo)]
+    pub fn set_receive_video(&self, receive: bool) {
+        self.engine.set_receive_video(receive);
+    }
+
+    /// The last [`Self::set_receive_video`]; `true` until the first.
+    #[wasm_bindgen(getter, js_name = receivesVideo)]
+    pub fn receives_video(&self) -> bool {
+        self.engine.receives_video()
+    }
+
     /// Ranks tiles by what members are doing only past `tiles` remote tiles;
     /// at or below it they keep join order, heroes first, so a small call
     /// does not shuffle. A hint: what fits on screen is a good value. The
@@ -627,6 +673,63 @@ impl From<Interruptions> for WasmInterruptions {
             members_unreachable: record.members_unreachable,
             unable_to_decrypt: record.unable_to_decrypt,
             unmappable: record.unmappable,
+        }
+    }
+}
+
+/// `MediaConstraintsIn` in `ts_types`.
+#[derive(Deserialize)]
+struct WasmMediaConstraintsIn {
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default = "yes")]
+    visible: bool,
+    #[serde(default)]
+    detail: WasmVideoDetailIn,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Default, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WasmVideoDetailIn {
+    #[default]
+    Auto,
+    Dimensions {
+        width: u32,
+        height: u32,
+    },
+    Quality {
+        limit: WasmQualityLimit,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WasmQualityLimit {
+    Low,
+    Medium,
+    High,
+}
+
+impl From<WasmMediaConstraintsIn> for MediaConstraints {
+    fn from(constraints: WasmMediaConstraintsIn) -> Self {
+        Self {
+            enabled: constraints.enabled,
+            visible: constraints.visible,
+            detail: match constraints.detail {
+                WasmVideoDetailIn::Auto => VideoDetail::Auto,
+                WasmVideoDetailIn::Dimensions { width, height } => {
+                    VideoDetail::Dimensions(Dimensions { width, height })
+                }
+                WasmVideoDetailIn::Quality { limit } => VideoDetail::Quality(match limit {
+                    WasmQualityLimit::Low => QualityLimit::Low,
+                    WasmQualityLimit::Medium => QualityLimit::Medium,
+                    WasmQualityLimit::High => QualityLimit::High,
+                }),
+            },
         }
     }
 }

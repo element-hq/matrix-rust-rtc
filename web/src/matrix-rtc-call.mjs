@@ -27,6 +27,28 @@ const KNOWN_KINDS = new Set([
   'screen_share_audio',
 ]);
 
+const VIDEO_KINDS = new Set(['camera', 'screen_share']);
+
+/**
+ * One stream's `RtcResolvedConstraints` onto its livekit-js publication.
+ * `off` pauses like `paused`, as the native transport does: the same zero
+ * bandwidth, and a stream that comes back at once. A size asks the SFU for
+ * the smallest simulcast layer tall enough; a quality, for that layer.
+ */
+function applyConstraints(livekit, publication, { demand, detail }) {
+  const active = demand === 'active';
+  publication.setEnabled(active);
+  if (!active || !VIDEO_KINDS.has(publication.source)) return;
+  if (detail.type === 'dimensions') {
+    publication.setVideoDimensions({ width: detail.width, height: detail.height });
+  } else if (detail.type === 'quality') {
+    const { VideoQuality } = livekit;
+    publication.setVideoQuality(
+      { low: VideoQuality.LOW, medium: VideoQuality.MEDIUM, high: VideoQuality.HIGH }[detail.limit],
+    );
+  }
+}
+
 export class MatrixRtcCall {
   /**
    * @param {object} options
@@ -186,15 +208,31 @@ export class MatrixRtcCall {
     // a peer reached through two rooms, or our own publication seen from a
     // second one, would otherwise arrive twice.
     let wanted = new Set();
+    // While video is not received (`setReceiveVideo(false)`), a camera or
+    // screen share is not subscribed; it is once video is received again.
+    let receiveVideo = true;
+    const subscribable = (publication) => receiveVideo || !VIDEO_KINDS.has(publication.source);
     const subscribeWanted = (participant) => {
       if (!wanted.has(participant.identity)) return;
       for (const publication of participant.trackPublications.values()) {
-        if (!publication.isDesired) publication.setSubscribed(true);
+        if (!publication.isDesired && subscribable(publication)) publication.setSubscribed(true);
       }
     };
     room.on(this.livekit.RoomEvent.TrackPublished, (publication, participant) => {
-      if (wanted.has(participant.identity)) publication.setSubscribed(true);
+      if (wanted.has(participant.identity) && subscribable(publication)) {
+        publication.setSubscribed(true);
+      }
     });
+    // What the core asked for each stream, by identity and kind: applied at
+    // once when the track is subscribed, else as soon as it is.
+    const desired = new Map();
+    const constrain = (participant, publication) => {
+      const constraints = desired.get(`${participant.identity}|${publication.source}`);
+      if (constraints && publication.isSubscribed) applyConstraints(this.livekit, publication, constraints);
+    };
+    room.on(this.livekit.RoomEvent.TrackSubscribed, (_track, publication, participant) =>
+      constrain(participant, publication),
+    );
     this.registerSink(room, sink, request.connectionKey, request.e2ee);
     this.onRoomCreated(room, request.connectionKey);
     await room.connect(request.sfuUrl, request.jwt, { autoSubscribe: false });
@@ -206,6 +244,21 @@ export class MatrixRtcCall {
       },
       setWanted: (identities) => {
         wanted = new Set(identities);
+        for (const participant of room.remoteParticipants.values()) {
+          subscribeWanted(participant);
+        }
+      },
+      applyConstraints: (identity, kind, constraints) => {
+        desired.set(`${identity}|${kind}`, constraints);
+        const participant = room.getParticipantByIdentity?.(identity);
+        const publication = participant
+          ? [...participant.trackPublications.values()].find((p) => p.source === kind)
+          : undefined;
+        if (publication) constrain(participant, publication);
+      },
+      setReceiveVideo: (receive) => {
+        receiveVideo = receive;
+        if (!receive) return;
         for (const participant of room.remoteParticipants.values()) {
           subscribeWanted(participant);
         }

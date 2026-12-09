@@ -39,6 +39,8 @@ function fakeDelegate() {
     rosters: [],
     tileRosters: [],
     localStates: [],
+    constraints: [],
+    receiveVideo: [],
     closed: 0,
   };
   const delegate = {
@@ -56,6 +58,12 @@ function fakeDelegate() {
         close: () => {
           log.closed += 1;
           return Promise.resolve();
+        },
+        applyConstraints: (identity, kind, constraints) => {
+          log.constraints.push({ connectionKey: request.connectionKey, identity, kind, constraints });
+        },
+        setReceiveVideo: (receive) => {
+          log.receiveVideo.push(receive);
         },
       });
     },
@@ -253,6 +261,36 @@ describe('web media roster over a fake transport delegate', () => {
     await waitFor(() => session.roster().detail.length === 2, 'the window plus `also`');
     expect(() => session.setDetailWindow(0, 1, [{ member_id: 'x', kind: 'nonsense' }])).toThrow(/invalid tile ids/);
     session.setRankingThreshold(4);
+
+    // Constraints reach the room handle of the connection serving the
+    // member, under its livekit-js identity, resolved.
+    session.setConstraints('peer-member-1', 'camera', {
+      visible: true,
+      detail: { type: 'dimensions', width: 480, height: 360 },
+    });
+    const applied = await waitFor(() => log.constraints.at(-1), 'the constraints applied');
+    expect(applied).toEqual({
+      connectionKey: ownKey,
+      identity: peer.rtc_identity,
+      kind: 'camera',
+      constraints: { demand: 'active', detail: { type: 'dimensions', width: 480, height: 360 } },
+    });
+    session.setConstraints('peer-member-1', 'camera', { visible: false });
+    await waitFor(() => log.constraints.at(-1).constraints.demand === 'paused', 'the pause');
+    expect(() => session.setConstraints('peer-member-1', 'nonsense', {})).toThrow(/unknown stream kind/);
+    expect(() =>
+      session.setConstraints('peer-member-1', 'camera', { detail: { type: 'huge' } }),
+    ).toThrow(/invalid constraints/);
+
+    // The call-wide switch reaches every room, and wins over the stream's own.
+    expect(session.receivesVideo).toBe(true);
+    session.setReceiveVideo(false);
+    expect(session.receivesVideo).toBe(false);
+    await waitFor(() => log.receiveVideo.includes(false), 'setReceiveVideo(false) on the handles');
+    session.setConstraints('peer-member-1', 'camera', { visible: true });
+    await waitFor(() => log.constraints.length >= 3, 'the constraints applied again');
+    expect(log.constraints.at(-1).constraints.demand).toBe('paused');
+    session.setReceiveVideo(true);
 
     // A transport-level leave is diagnostics, never roster truth.
     sink.remoteLeft(peer.rtc_identity);
