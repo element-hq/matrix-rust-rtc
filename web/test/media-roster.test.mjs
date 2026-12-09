@@ -178,7 +178,9 @@ describe('web media roster over a fake transport delegate', () => {
     expect(me.rtc_identity).toBe(session.ownRtcIdentity());
     expect(peer.is_local).toBe(false);
     expect(peer.connection).toBe('connected');
-    expect(peer.unable_to_decrypt ?? null).toBe(null);
+    // `null`, as declared, not left out.
+    expect(peer.unable_to_decrypt).toBe(null);
+    expect(peer.hand_raised_position).toBe(null);
     expect(peer.rtc_identity).not.toBe('@peer:example.org:PEERDEVICE');
     expect(peer.rtc_identity).toMatch(/^[A-Za-z0-9+/]{43}$/);
     expect(me.rtc_identity).toMatch(/^[A-Za-z0-9+/]{43}$/);
@@ -233,7 +235,7 @@ describe('web media roster over a fake transport delegate', () => {
       connection: 'connected',
       rtc_identities: peer.rtc_identities,
     });
-    expect(peerTile.unable_to_decrypt ?? null).toBe(null);
+    expect(peerTile.unable_to_decrypt).toBe(null);
     const local = await waitFor(() => session.localState(), 'our own tile');
     expect(local.tile).toMatchObject({ member_id: memberId, kind: 'person', rtc_identities: [me.rtc_identity] });
     expect(local.is_screen_sharing).toBe(false);

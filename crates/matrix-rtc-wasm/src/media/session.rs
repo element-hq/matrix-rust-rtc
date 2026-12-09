@@ -247,7 +247,7 @@ impl WasmRtcCall {
                         .iter()
                         .map(|participant| to_wasm_participant(&identities, participant))
                         .collect();
-                    match serde_wasm_bindgen::to_value(&roster) {
+                    match crate::to_js(&roster) {
                         Ok(roster) => {
                             let _ = on_participants.call1(&JsValue::NULL, &roster);
                         }
@@ -285,7 +285,7 @@ impl WasmRtcCall {
                     match events.recv().await {
                         Ok(event) => {
                             let event = WasmCallEvent::from(event);
-                            match serde_wasm_bindgen::to_value(&event) {
+                            match crate::to_js(&event) {
                                 Ok(event) => {
                                     let _ = on_event.call1(&JsValue::NULL, &event);
                                 }
@@ -309,7 +309,7 @@ impl WasmRtcCall {
             wasm_bindgen_futures::spawn_local(async move {
                 while interruptions.changed().await.is_ok() {
                     let record = WasmInterruptions::from(interruptions.borrow_and_update().clone());
-                    match serde_wasm_bindgen::to_value(&record) {
+                    match crate::to_js(&record) {
                         Ok(record) => {
                             let _ = on_interruptions.call1(&JsValue::NULL, &record);
                         }
@@ -326,7 +326,7 @@ impl WasmRtcCall {
                 while status.changed().await.is_ok() {
                     let current = status.borrow_and_update().clone();
                     let ended = matches!(current, CallStatus::Ended { .. });
-                    match serde_wasm_bindgen::to_value(&WasmCallStatus::from(current)) {
+                    match crate::to_js(&WasmCallStatus::from(current)) {
                         Ok(value) => {
                             let _ = on_status.call1(&JsValue::NULL, &value);
                         }
@@ -365,7 +365,7 @@ fn pump_watch<T, W>(
     wasm_bindgen_futures::spawn_local(async move {
         while receiver.changed().await.is_ok() {
             let value = convert(&receiver.borrow_and_update());
-            match serde_wasm_bindgen::to_value(&value) {
+            match crate::to_js(&value) {
                 Ok(value) => {
                     let _ = callback.call1(&JsValue::NULL, &value);
                 }
@@ -451,7 +451,7 @@ impl WasmMediaSession {
     /// Our own tile is not in it: see [`Self::local_state`].
     #[wasm_bindgen(unchecked_return_type = "RtcTileRoster")]
     pub fn roster(&self) -> Result<JsValue, JsError> {
-        serde_wasm_bindgen::to_value(&WasmTileRoster::new(&self.identities, &self.engine.tiles()))
+        crate::to_js(&WasmTileRoster::new(&self.identities, &self.engine.tiles()))
             .map_err(|err| JsError::new(&err.to_string()))
     }
 
@@ -463,7 +463,7 @@ impl WasmMediaSession {
             .engine
             .local_state()
             .map(|state| WasmLocalState::new(&self.identities, &state));
-        serde_wasm_bindgen::to_value(&state).map_err(|err| JsError::new(&err.to_string()))
+        crate::to_js(&state).map_err(|err| JsError::new(&err.to_string()))
     }
 
     /// Declares which tiles get full records in the roster: ranks
@@ -507,13 +507,13 @@ impl WasmMediaSession {
             .iter()
             .map(|participant| to_wasm_participant(&self.identities, participant))
             .collect();
-        serde_wasm_bindgen::to_value(&roster).map_err(|err| JsError::new(&err.to_string()))
+        crate::to_js(&roster).map_err(|err| JsError::new(&err.to_string()))
     }
 
     /// What is interrupting the call now, cause by cause (034 R38).
     #[wasm_bindgen(unchecked_return_type = "RtcInterruptions")]
     pub fn interruptions(&self) -> Result<JsValue, JsError> {
-        serde_wasm_bindgen::to_value(&WasmInterruptions::from(self.engine.interruptions()))
+        crate::to_js(&WasmInterruptions::from(self.engine.interruptions()))
             .map_err(|err| JsError::new(&err.to_string()))
     }
 

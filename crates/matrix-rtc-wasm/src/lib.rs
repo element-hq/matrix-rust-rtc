@@ -53,6 +53,15 @@ fn js_error(error: impl std::fmt::Display) -> JsError {
     JsError::new(&error.to_string())
 }
 
+/// What is handed to the page, as `ts_types` declares it: `None` as `null`
+/// (serde-wasm-bindgen's default leaves the field `undefined`, which a
+/// `| null` check misses) and maps as plain objects.
+pub(crate) fn to_js<T: Serialize + ?Sized>(
+    value: &T,
+) -> Result<JsValue, serde_wasm_bindgen::Error> {
+    value.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+}
+
 #[wasm_bindgen]
 /// One per Matrix session, over the page's `MatrixBackendHost`. Creating it
 /// does no I/O; [`Self::room`] opens the rooms the page has calls in.
@@ -182,7 +191,7 @@ impl WasmRtcClient {
 }
 
 fn signalling_health_value(health: matrix_rtc_call::SignallingHealth) -> Result<JsValue, JsError> {
-    serde_wasm_bindgen::to_value(&status::WasmSignallingHealth::from(health)).map_err(js_error)
+    to_js(&status::WasmSignallingHealth::from(health)).map_err(js_error)
 }
 
 #[wasm_bindgen]
@@ -471,14 +480,13 @@ impl WasmRtcCall {
     /// delegate's `onStatus`.
     #[wasm_bindgen(getter, unchecked_return_type = "RtcCallStatus")]
     pub fn status(&self) -> Result<JsValue, JsError> {
-        serde_wasm_bindgen::to_value(&status::WasmCallStatus::from(self.call.status()))
-            .map_err(js_error)
+        to_js(&status::WasmCallStatus::from(self.call.status())).map_err(js_error)
     }
 
     /// The raised hands, oldest first, as `RaisedHand[]`.
     #[wasm_bindgen(js_name = raisedHands, unchecked_return_type = "RaisedHand[]")]
     pub async fn raised_hands(&self) -> Result<JsValue, JsError> {
-        serde_wasm_bindgen::to_value(&self.call.raised_hands().await).map_err(js_error)
+        to_js(&self.call.raised_hands().await).map_err(js_error)
     }
 
     /// Leaves the slot; the call is over and its media stopped at once, and
@@ -551,7 +559,7 @@ pub fn reaction_catalog() -> Result<JsValue, JsError> {
                 .to_owned(),
         })
         .collect();
-    serde_wasm_bindgen::to_value(&catalogue).map_err(|err| JsError::new(&err.to_string()))
+    to_js(&catalogue).map_err(|err| JsError::new(&err.to_string()))
 }
 
 /// The sound asset to play for a reaction `name`: a catalogue entry's sound,
