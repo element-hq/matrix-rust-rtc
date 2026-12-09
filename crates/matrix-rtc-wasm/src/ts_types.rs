@@ -335,6 +335,19 @@ export interface RtcRoomHandle {
     setReceiveVideo?(receive: boolean): void;
 }
 
+/**
+ * What `room()`, `joinCall()`, `leave()` and `connectMedia()` reject with: an `Error` named `RtcError`, its kind in
+ * `code` and that kind's fields beside it, so a page tells a timed-out join from a refused one (034 R27).
+ * Anything else these reject with (bad arguments) is a plain `Error`.
+ */
+export type RtcError = Error & { name: "RtcError" } & (
+    | { code: "join_timed_out" | "token_endpoint_unsupported" | "room_already_open" | "backend" | "reaction" | "call_over" | "invalid_input" }
+    | { code: "join_refused"; errcode: string | null; reason: string }
+    | { code: "slot_closed"; slot_id: string }
+    | { code: "no_livekit_transport"; transport_type: string }
+    | { code: "not_joined" | "unsupported_transport" | "transport" }
+);
+
 /** The object driving livekit-js for `connectMedia`. */
 export interface MediaDelegate {
     /** POST `body` as JSON to `url`; resolve with the HTTP status and raw response text. */

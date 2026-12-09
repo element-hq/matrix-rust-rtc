@@ -17,6 +17,7 @@ log only.
 
 - The wasm bindings expose the tile roster as the FFI does: `onRoster` and `onLocalState` on the media delegate, and `roster()`, `localState()`, `setDetailWindow()` and `setRankingThreshold()` on `WasmMediaSession`, each tile carrying the livekit-js identities its tracks are found by.
 - The wasm bindings take video constraints through the core, as the FFI does: `setConstraints(member_id, kind, constraints)`, `setReceiveVideo()` and `receivesVideo` on `WasmMediaSession`, applied, debounced and re-applied by the pool through the room handle's new optional `applyConstraints` and `setReceiveVideo`. `MatrixRtcCall`'s rooms implement both; a page whose handle has neither receives everything, as before.
+- The wasm bindings' `room()`, `joinCall()`, `leave()` and `connectMedia()` reject with a typed `RtcError`: an `Error` with a `code` (`join_timed_out`, `join_refused` with `errcode` and `reason`, `slot_closed`, `no_livekit_transport`, `token_endpoint_unsupported`, …) as the FFI's error variants have it, so a page no longer reads the kind off the message.
 - `RtcClient.open_room` returns the room before it seeds, with `RtcRoom.wait_until_seeded`, so a host whose bindings cannot cancel a call (Swift) can give up on a room that never seeds by shutting it down; until then the room refuses joins and reads.
 
 ### Fixed

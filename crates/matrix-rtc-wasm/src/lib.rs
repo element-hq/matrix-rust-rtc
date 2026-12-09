@@ -35,6 +35,7 @@ use matrix_rtc_core::{EncryptionConfig, LeaveSessionParams, MatrixBackend, SlotE
 
 mod backend;
 mod compat;
+mod error;
 mod logging;
 mod media;
 mod status;
@@ -167,7 +168,7 @@ impl WasmRtcClient {
         &self,
         room_id: String,
         #[wasm_bindgen(unchecked_param_type = "RoomOptionsIn | null | undefined")] options: JsValue,
-    ) -> Result<WasmRtcRoom, JsError> {
+    ) -> Result<WasmRtcRoom, JsValue> {
         let options: Option<WasmRoomOptions> = serde_wasm_bindgen::from_value(options)
             .map_err(|err| JsError::new(&format!("invalid room options: {err}")))?;
         let compat = compat::parse_compat(
@@ -180,7 +181,7 @@ impl WasmRtcClient {
             .client
             .room(room_id.clone(), RoomOptions { format: compat })
             .await
-            .map_err(js_error)?;
+            .map_err(error::rtc_error)?;
         room.seeded().await;
         log::info!("client: [{room_id}] open and seeded");
         Ok(WasmRtcRoom {
@@ -269,7 +270,7 @@ impl WasmRtcRoom {
     pub async fn join_call(
         &self,
         #[wasm_bindgen(unchecked_param_type = "JoinParamsIn")] params: JsValue,
-    ) -> Result<WasmRtcCall, JsError> {
+    ) -> Result<WasmRtcCall, JsValue> {
         let params: WasmJoinSessionParams =
             serde_wasm_bindgen::from_value(params).map_err(|err| {
                 log::warn!("room: invalid join params: {err}");
@@ -287,7 +288,7 @@ impl WasmRtcRoom {
         let room = self.open().await?;
         let call = room.join_call(options).await.map_err(|err| {
             log::warn!("room: [{}] join failed: {err}", self.room_id);
-            js_error(err)
+            error::rtc_error(err)
         })?;
         log::info!(
             "room: [{}/{}] joined as {}",
@@ -499,7 +500,7 @@ impl WasmRtcCall {
     pub async fn leave(
         &self,
         #[wasm_bindgen(unchecked_param_type = "LeaveParamsIn | null | undefined")] params: JsValue,
-    ) -> Result<(), JsError> {
+    ) -> Result<(), JsValue> {
         let params: Option<WasmLeaveSessionParams> = serde_wasm_bindgen::from_value(params)
             .map_err(|err| JsError::new(&format!("invalid leave params: {err}")))?;
         let params = params.unwrap_or_default();
@@ -515,7 +516,7 @@ impl WasmRtcCall {
             .inspect(|()| log::info!("call: leave succeeded"))
             .map_err(|err| {
                 log::warn!("call: leave failed: {err}");
-                js_error(err)
+                error::rtc_error(err)
             })
     }
 }

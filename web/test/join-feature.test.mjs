@@ -73,6 +73,7 @@ describe('WASM bindings with a mock backend host', () => {
       expect(host._toDevice()).not.toBeNull();
 
       await expect(client.room(ROOM_ID, undefined)).rejects.toThrow(/already open/);
+      await expect(client.room(ROOM_ID, undefined)).rejects.toMatchObject({ code: 'room_already_open' });
     });
 
     it('joinCall() with transport: undefined takes the advertised one, like no key', async () => {
@@ -158,6 +159,7 @@ describe('WASM bindings with a mock backend host', () => {
 
       expect(call.isLive).toBe(false);
       await expect(call.leave(undefined)).rejects.toThrow(/over/);
+      await expect(call.leave(undefined)).rejects.toMatchObject({ name: 'RtcError', code: 'call_over' });
     });
 
     it('joining a joined slot is refused', async () => {
@@ -190,6 +192,12 @@ describe('WASM bindings with a mock backend host', () => {
       const client = new bindings.WasmRtcClient(closed);
       const room = await client.room(ROOM_ID, undefined);
       await expect(room.joinCall(joinParams)).rejects.toThrow(/not open/);
+      // Typed, as the FFI's errors are: the page reads the kind, not the text.
+      await expect(room.joinCall(joinParams)).rejects.toMatchObject({
+        name: 'RtcError',
+        code: 'slot_closed',
+        slot_id: `m.call#${APPLICATION_SLOT_ID}`,
+      });
       expect(closed._getStickyEvents().length).toBe(0);
     });
 

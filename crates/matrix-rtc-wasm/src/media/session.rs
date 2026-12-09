@@ -144,7 +144,7 @@ impl WasmRtcCall {
         &self,
         #[wasm_bindgen(unchecked_param_type = "MediaSessionConfigIn")] config: JsValue,
         #[wasm_bindgen(unchecked_param_type = "MediaDelegate")] delegate: JsValue,
-    ) -> Result<WasmMediaSession, JsError> {
+    ) -> Result<WasmMediaSession, JsValue> {
         let config: WasmMediaSessionConfig = if config.is_undefined() || config.is_null() {
             WasmMediaSessionConfig::default()
         } else {
@@ -164,7 +164,8 @@ impl WasmRtcCall {
                 return Err(JsError::new(&format!(
                     "format {requested:?} disagrees with the mode this room was \
                      joined in ({compat:?}); set the mode on join and drop it here",
-                )));
+                ))
+                .into());
             }
         }
         if compat != MembershipFormat::Msc {
@@ -230,7 +231,7 @@ impl WasmRtcCall {
             },
         )
         .await
-        .map_err(|error| JsError::new(&error.to_string()))?;
+        .map_err(crate::error::attach_error)?;
 
         // Roster, event, and switch-complete delivery run as spawned pumps
         // owning their receivers, invoking the delegate's optional callbacks.
