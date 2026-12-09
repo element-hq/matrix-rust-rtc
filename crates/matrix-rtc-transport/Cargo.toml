@@ -30,6 +30,8 @@ thiserror.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
+# Parses a peer's `livekit_service_url` before our OpenID token is sent to it.
+url = "2.5"
 base64 = "0.22"
 
 [features]

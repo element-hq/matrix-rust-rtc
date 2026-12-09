@@ -373,9 +373,9 @@ impl Connector {
 }
 
 /// A token failure: a homeserver without MSC4195's `get_token` ends the call
-/// (spec 038 R44); a 4xx from the JWT service, another 4xx other than a rate
-/// limit from the homeserver, or a host refusal, is a refusal; anything else
-/// may pass.
+/// (spec 038 R44); a 4xx from the JWT service, an insecure JWT service URL,
+/// another 4xx other than a rate limit from the homeserver, or a host refusal,
+/// is a refusal; anything else may pass.
 fn classify_token_error(error: crate::Error) -> TransportError {
     match &error {
         crate::Error::TokenEndpointUnsupported(_) => {
@@ -384,6 +384,9 @@ fn classify_token_error(error: crate::Error) -> TransportError {
         crate::Error::Service(TokenServiceError::Rejected { status, .. })
             if (400..500).contains(status) =>
         {
+            TransportError::Refused(error.to_string())
+        }
+        crate::Error::Service(TokenServiceError::InsecureServiceUrl(_)) => {
             TransportError::Refused(error.to_string())
         }
         crate::Error::Backend(backend)

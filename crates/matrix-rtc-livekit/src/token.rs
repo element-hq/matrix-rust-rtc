@@ -33,7 +33,8 @@ pub async fn get_legacy_token(
     device_id: &str,
     openid_token: &OpenIdToken,
 ) -> Result<SfuToken, Error> {
-    let (endpoint, body) = legacy_token_request(livekit_service_url, room, device_id, openid_token);
+    let (endpoint, body) =
+        legacy_token_request(livekit_service_url, room, device_id, openid_token)?;
     post_for_token(http, &endpoint, &body, room).await
 }
 
