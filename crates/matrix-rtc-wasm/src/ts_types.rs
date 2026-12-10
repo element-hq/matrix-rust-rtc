@@ -250,18 +250,120 @@ export interface StabilityConfigIn {
     key_grace_ms?: number;
 }
 
+/** What a tile draws: a person (their camera, and their microphone state), or a screen they share. */
+export type RtcTileKind = "person" | "screen_share";
+
+/** One tile's identity, stable while the tile is in the call. */
+export interface RtcTileId {
+    member_id: string;
+    kind: RtcTileKind;
+}
+
+/** A tile's place in the order: enough to place it and draw it as an avatar with a name, for every tile. */
+export interface RtcTileRef {
+    id: RtcTileId;
+    user_id: string;
+    /** Sorts above everything else: a screen share. */
+    hero: boolean;
+}
+
+/** One tile's full record, for the tiles in the detail window and for our own. */
+export interface RtcCallTile {
+    member_id: string;
+    kind: RtcTileKind;
+    user_id: string;
+    device_id: string | null;
+    hero: boolean;
+    /** The tile's own stream is present and unmuted. */
+    has_video: boolean;
+    /** The member's microphone is absent or muted. */
+    microphone_muted: boolean;
+    /** Speaking now, not damped: the speaking ring. The order is damped, this flag is not. */
+    speaking: boolean;
+    hand_raised_at_ms: number | null;
+    hand_raised_position: number | null;
+    joined_at_ms: number | null;
+    /** Draw the avatar over a remote tile that is not `connected`, or is `unable_to_decrypt`. */
+    connection: RtcConnectionState;
+    unable_to_decrypt: RtcUnableToDecrypt | null;
+    /** The livekit-js identities of the member, to find the tile's track by: as on `RtcParticipant`. */
+    rtc_identities: string[];
+}
+
+/** The remote tiles: all of them in rank order, and full records for the detail window. Join `detail` to `order` by id, never by index. */
+export interface RtcTileRoster {
+    order: RtcTileRef[];
+    detail: RtcCallTile[];
+}
+
+/** Our own tile, beside the roster and never in it, and whether a screen share of ours is up and unmuted. */
+export interface RtcLocalState {
+    tile: RtcCallTile;
+    is_screen_sharing: boolean;
+}
+
+/** How much of a video to receive: no preference, the size it is drawn at (device pixels: the SFU picks the smallest layer tall enough), or a quality. */
+export type RtcVideoDetail =
+    | { type: "auto" }
+    | { type: "dimensions"; width: number; height: number }
+    | { type: "quality"; limit: "low" | "medium" | "high" };
+
+/** How one stream of one member is received, for `setConstraints`. Every field defaults to receiving it all. */
+export interface MediaConstraintsIn {
+    /** `false` releases the stream: for a tile the user closed, not one scrolled away. */
+    enabled?: boolean;
+    /** `false` pauses it: subscribed, nothing sent, resumes at once. */
+    visible?: boolean;
+    detail?: RtcVideoDetail;
+}
+
+/** What a room handle's `applyConstraints` applies to one stream, the call-wide receive switch folded in. */
+export interface RtcResolvedConstraints {
+    /** `paused`: subscribed, nothing sent, resumes at once. `off`: released as fully as livekit-js allows. */
+    demand: "active" | "paused" | "off";
+    detail: RtcVideoDetail;
+}
+
+/** What a media delegate's `connect` resolves with: one livekit-js room. */
+export interface RtcRoomHandle {
+    close(): Promise<unknown>;
+    /** Subscribe only these identities, on every call; without it, the room subscribes as it likes. */
+    setWanted?(identities: string[]): void;
+    /** Apply this to `identity`'s stream of `kind`, holding it until the track is subscribed. Without it, every stream is received as it comes. */
+    applyConstraints?(identity: string, kind: RtcStreamKind, constraints: RtcResolvedConstraints): void;
+    /** `false`: subscribe no video published from now on, and subscribe it once `true` again; what is already subscribed is paused through `applyConstraints`. */
+    setReceiveVideo?(receive: boolean): void;
+}
+
+/**
+ * What `room()`, `joinCall()`, `leave()` and `connectMedia()` reject with: an `Error` named `RtcError`, its kind in
+ * `code` and that kind's fields beside it, so a page tells a timed-out join from a refused one (034 R27).
+ * Anything else these reject with (bad arguments) is a plain `Error`.
+ */
+export type RtcError = Error & { name: "RtcError" } & (
+    | { code: "join_timed_out" | "token_endpoint_unsupported" | "room_already_open" | "backend" | "reaction" | "call_over" | "invalid_input" }
+    | { code: "join_refused"; errcode: string | null; reason: string }
+    | { code: "slot_closed"; slot_id: string }
+    | { code: "no_livekit_transport"; transport_type: string }
+    | { code: "not_joined" | "unsupported_transport" | "transport" }
+);
+
 /** The object driving livekit-js for `connectMedia`. */
 export interface MediaDelegate {
     /** POST `body` as JSON to `url`; resolve with the HTTP status and raw response text. */
     fetchJson(url: string, body: Record<string, unknown>): Promise<{ status: number; body: string }>;
     /** Connect a livekit-js Room and register the RoomEvent translation onto `sink`. With `setWanted`, the room subscribes only to the identities it is handed (connect it with `autoSubscribe: false`), on every call; without it, to whatever the room subscribes to. */
-    connect(request: { connectionKey: string; sfuUrl: string; jwt: string; e2ee: boolean }, sink: WasmConnectionEventSink): Promise<{ close(): Promise<unknown>; setWanted?(identities: string[]): void }>;
+    connect(request: { connectionKey: string; sfuUrl: string; jwt: string; e2ee: boolean }, sink: WasmConnectionEventSink): Promise<RtcRoomHandle>;
     /** Install a media key in livekit-js's key provider (per participant, HKDF material). */
     setKey(identity: string, index: number, key: Uint8Array): Promise<boolean | void>;
     /** Move the local sender onto a rotated key index. */
     setLocalKeyIndex?(index: number): void;
     /** The push half: the roster after each change. */
     onParticipants?(roster: RtcParticipant[]): void;
+    /** The tile roster: as it is first, then after each change. What a host draws, in order. */
+    onRoster?(roster: RtcTileRoster): void;
+    /** Our own tile: as it is first (`null` until our membership is on the roster), then after each change. */
+    onLocalState?(state: RtcLocalState | null): void;
     /** The push half: the unified call event stream. */
     onEvent?(event: RtcCallEvent): void;
     /** The call's status: as it is first, then each change, last the end. */

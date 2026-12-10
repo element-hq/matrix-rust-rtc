@@ -25,7 +25,9 @@
 //!   connect a livekit-js `Room` to `sfuUrl` with `jwt`, frame-encrypted
 //!   exactly when `e2ee` is set (refusing unencrypted tracks then), register
 //!   the RoomEvent translation onto `sink`, and resolve with a handle
-//!   exposing `close() -> Promise`
+//!   exposing `close() -> Promise`, and optionally `setWanted(identities)`,
+//!   `applyConstraints(identity, kind, constraints)` and
+//!   `setReceiveVideo(receive)` (`RtcRoomHandle` in `ts_types`)
 //! - `setLocalKeyIndex(index)` — move the local sender onto a rotated key
 //!   index (see `MediaKeyHandler::set_local_sender`)
 //! - `setKey(identity, index, key: Uint8Array) -> Promise<boolean|void>` —
@@ -48,8 +50,8 @@ use matrix_rtc_transport::livekit::transition::FlowChoice;
 use matrix_rtc_transport::livekit::{LiveKitTarget, SfuToken};
 use matrix_rtc_transport::{
     ConnectionContext, ConnectionEvent, FrameEncryptionState, MediaStreamKind, MediaTransport,
-    OwnFocusTransport, OwnMemberClaims, RemoteTrackHandle, SpeakingParticipant,
-    TransportConnection, TransportError,
+    OwnFocusTransport, OwnMemberClaims, QualityLimit, RemoteTrackHandle, ResolvedConstraints,
+    SpeakingParticipant, StreamDemand, TransportConnection, TransportError, VideoDetail,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -110,7 +112,7 @@ pub(crate) fn stream_kind_str(kind: MediaStreamKind) -> &'static str {
     }
 }
 
-fn parse_stream_kind(kind: &str) -> Option<MediaStreamKind> {
+pub(crate) fn parse_stream_kind(kind: &str) -> Option<MediaStreamKind> {
     Some(match kind {
         "microphone" => MediaStreamKind::Microphone,
         "camera" => MediaStreamKind::Camera,
@@ -510,6 +512,7 @@ impl OwnFocusTransport for JsMediaTransport {
             handle: Rc::new(RefCell::new(None)),
             token: Rc::new(RefCell::new(None)),
             wanted: Rc::new(RefCell::new(Vec::new())),
+            receive_video: Rc::new(RefCell::new(true)),
             ctx: ctx.clone(),
             connector: self.connector.clone(),
         }
@@ -582,6 +585,10 @@ pub(crate) struct JsTransportConnection {
     /// Who this connection receives ([`TransportConnection::set_wanted`]),
     /// handed to every room it connects.
     wanted: Rc<RefCell<Vec<String>>>,
+    /// Whether remote video is received
+    /// ([`TransportConnection::set_receive_video`]), handed to every room it
+    /// connects.
+    receive_video: Rc<RefCell<bool>>,
     ctx: ConnectionContext,
     connector: Rc<JsConnector>,
 }
@@ -592,8 +599,47 @@ impl TransportConnection for JsTransportConnection {
         &self.connection_key
     }
 
-    // `publish` and `apply_constraints` keep their defaults: on the web the
-    // app publishes and constrains through livekit-js directly.
+    // `publish` keeps its default: on the web the page publishes through
+    // livekit-js directly.
+
+    /// Through the room handle's optional `applyConstraints(identity, kind,
+    /// constraints)`. The pool applies them again when the stream appears and
+    /// after a reconnect, so the handle only needs to hold what it is given
+    /// until the track is subscribed. A handle without it receives every
+    /// stream as it comes.
+    async fn apply_constraints(
+        &self,
+        identity: &str,
+        kind: MediaStreamKind,
+        resolved: ResolvedConstraints,
+    ) -> Result<(), TransportError> {
+        let Some(handle) = self.handle.borrow().clone() else {
+            return Ok(());
+        };
+        let Some(method) = optional_method(&handle, "applyConstraints") else {
+            return Ok(());
+        };
+        let constraints = crate::to_js(&WasmResolvedConstraints::from(resolved))
+            .map_err(|error| TransportError::Unsupported(error.to_string()))?;
+        method
+            .call3(
+                &handle,
+                &JsValue::from_str(identity),
+                &JsValue::from_str(stream_kind_str(kind)),
+                &constraints,
+            )
+            .map(|_| ())
+            .map_err(|error| TransportError::Unsupported(js_error_string(error)))
+    }
+
+    /// Through the room handle's optional `setReceiveVideo(receive)`, now and
+    /// on every later room.
+    fn set_receive_video(&self, receive: bool) {
+        *self.receive_video.borrow_mut() = receive;
+        if let Some(handle) = self.handle.borrow().as_ref() {
+            hand_receive_video(handle, receive);
+        }
+    }
 
     /// Through the delegate's `setLocalKeyIndex(index)`.
     fn set_local_key_index(&self, index: u8) {
@@ -644,6 +690,12 @@ impl TransportConnection for JsTransportConnection {
             .connector
             .connect(&self.connection_key, &token, self.ctx.e2ee)
             .await?;
+        // Before `setWanted`, which subscribes: video held back is not
+        // subscribed at all. Every room starts receiving, so only `false` is
+        // worth telling.
+        if !*self.receive_video.borrow() {
+            hand_receive_video(&handle, false);
+        }
         hand_wanted(&handle, &self.wanted.borrow());
         let previous = self.handle.borrow_mut().replace(handle);
         if let Some(previous) = previous {
@@ -665,12 +717,76 @@ impl TransportConnection for JsTransportConnection {
     }
 }
 
+/// A method of the room handle the page may leave out.
+fn optional_method(handle: &JsValue, name: &str) -> Option<Function> {
+    Reflect::get(handle, &JsValue::from_str(name))
+        .ok()
+        .and_then(|method| method.dyn_into::<Function>().ok())
+}
+
+/// Calls the room handle's optional `setReceiveVideo(receive)`.
+fn hand_receive_video(handle: &JsValue, receive: bool) {
+    let Some(method) = optional_method(handle, "setReceiveVideo") else {
+        return;
+    };
+    if let Err(error) = method.call1(handle, &JsValue::from_bool(receive)) {
+        log::warn!("media: setReceiveVideo threw: {error:?}");
+    }
+}
+
+/// `RtcResolvedConstraints` in `ts_types`: what the room handle applies to
+/// one stream, with the call-wide receive switch already folded in.
+#[derive(Serialize)]
+struct WasmResolvedConstraints {
+    /// `active`, `paused` (subscribed, nothing sent: resumes at once) or
+    /// `off` (released as fully as livekit-js allows).
+    demand: &'static str,
+    detail: WasmVideoDetail,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WasmVideoDetail {
+    Auto,
+    Dimensions { width: u32, height: u32 },
+    Quality { limit: &'static str },
+}
+
+impl From<VideoDetail> for WasmVideoDetail {
+    fn from(detail: VideoDetail) -> Self {
+        match detail {
+            VideoDetail::Auto => Self::Auto,
+            VideoDetail::Dimensions(size) => Self::Dimensions {
+                width: size.width,
+                height: size.height,
+            },
+            VideoDetail::Quality(limit) => Self::Quality {
+                limit: match limit {
+                    QualityLimit::Low => "low",
+                    QualityLimit::Medium => "medium",
+                    QualityLimit::High => "high",
+                },
+            },
+        }
+    }
+}
+
+impl From<ResolvedConstraints> for WasmResolvedConstraints {
+    fn from(resolved: ResolvedConstraints) -> Self {
+        Self {
+            demand: match resolved.demand {
+                StreamDemand::Active => "active",
+                StreamDemand::Paused => "paused",
+                StreamDemand::Off => "off",
+            },
+            detail: resolved.detail.into(),
+        }
+    }
+}
+
 /// Calls the room handle's optional `setWanted(identities)`.
 fn hand_wanted(handle: &JsValue, identities: &[String]) {
-    let method = Reflect::get(handle, &JsValue::from_str("setWanted"))
-        .ok()
-        .and_then(|method| method.dyn_into::<Function>().ok());
-    let Some(method) = method else {
+    let Some(method) = optional_method(handle, "setWanted") else {
         return;
     };
     let list: Array = identities.iter().map(|id| JsValue::from_str(id)).collect();

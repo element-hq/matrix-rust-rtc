@@ -35,6 +35,7 @@ use matrix_rtc_core::{EncryptionConfig, LeaveSessionParams, MatrixBackend, SlotE
 
 mod backend;
 mod compat;
+mod error;
 mod logging;
 mod media;
 mod status;
@@ -51,6 +52,15 @@ type Call = matrix_rtc_call::RtcCall<JsBackend>;
 
 fn js_error(error: impl std::fmt::Display) -> JsError {
     JsError::new(&error.to_string())
+}
+
+/// What is handed to the page, as `ts_types` declares it: `None` as `null`
+/// (serde-wasm-bindgen's default leaves the field `undefined`, which a
+/// `| null` check misses) and maps as plain objects.
+pub(crate) fn to_js<T: Serialize + ?Sized>(
+    value: &T,
+) -> Result<JsValue, serde_wasm_bindgen::Error> {
+    value.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
 }
 
 #[wasm_bindgen]
@@ -158,7 +168,7 @@ impl WasmRtcClient {
         &self,
         room_id: String,
         #[wasm_bindgen(unchecked_param_type = "RoomOptionsIn | null | undefined")] options: JsValue,
-    ) -> Result<WasmRtcRoom, JsError> {
+    ) -> Result<WasmRtcRoom, JsValue> {
         let options: Option<WasmRoomOptions> = serde_wasm_bindgen::from_value(options)
             .map_err(|err| JsError::new(&format!("invalid room options: {err}")))?;
         let compat = compat::parse_compat(
@@ -171,7 +181,7 @@ impl WasmRtcClient {
             .client
             .room(room_id.clone(), RoomOptions { format: compat })
             .await
-            .map_err(js_error)?;
+            .map_err(error::rtc_error)?;
         room.seeded().await;
         log::info!("client: [{room_id}] open and seeded");
         Ok(WasmRtcRoom {
@@ -182,7 +192,7 @@ impl WasmRtcClient {
 }
 
 fn signalling_health_value(health: matrix_rtc_call::SignallingHealth) -> Result<JsValue, JsError> {
-    serde_wasm_bindgen::to_value(&status::WasmSignallingHealth::from(health)).map_err(js_error)
+    to_js(&status::WasmSignallingHealth::from(health)).map_err(js_error)
 }
 
 #[wasm_bindgen]
@@ -260,7 +270,7 @@ impl WasmRtcRoom {
     pub async fn join_call(
         &self,
         #[wasm_bindgen(unchecked_param_type = "JoinParamsIn")] params: JsValue,
-    ) -> Result<WasmRtcCall, JsError> {
+    ) -> Result<WasmRtcCall, JsValue> {
         let params: WasmJoinSessionParams =
             serde_wasm_bindgen::from_value(params).map_err(|err| {
                 log::warn!("room: invalid join params: {err}");
@@ -278,7 +288,7 @@ impl WasmRtcRoom {
         let room = self.open().await?;
         let call = room.join_call(options).await.map_err(|err| {
             log::warn!("room: [{}] join failed: {err}", self.room_id);
-            js_error(err)
+            error::rtc_error(err)
         })?;
         log::info!(
             "room: [{}/{}] joined as {}",
@@ -471,14 +481,13 @@ impl WasmRtcCall {
     /// delegate's `onStatus`.
     #[wasm_bindgen(getter, unchecked_return_type = "RtcCallStatus")]
     pub fn status(&self) -> Result<JsValue, JsError> {
-        serde_wasm_bindgen::to_value(&status::WasmCallStatus::from(self.call.status()))
-            .map_err(js_error)
+        to_js(&status::WasmCallStatus::from(self.call.status())).map_err(js_error)
     }
 
     /// The raised hands, oldest first, as `RaisedHand[]`.
     #[wasm_bindgen(js_name = raisedHands, unchecked_return_type = "RaisedHand[]")]
     pub async fn raised_hands(&self) -> Result<JsValue, JsError> {
-        serde_wasm_bindgen::to_value(&self.call.raised_hands().await).map_err(js_error)
+        to_js(&self.call.raised_hands().await).map_err(js_error)
     }
 
     /// Leaves the slot; the call is over and its media stopped at once, and
@@ -491,7 +500,7 @@ impl WasmRtcCall {
     pub async fn leave(
         &self,
         #[wasm_bindgen(unchecked_param_type = "LeaveParamsIn | null | undefined")] params: JsValue,
-    ) -> Result<(), JsError> {
+    ) -> Result<(), JsValue> {
         let params: Option<WasmLeaveSessionParams> = serde_wasm_bindgen::from_value(params)
             .map_err(|err| JsError::new(&format!("invalid leave params: {err}")))?;
         let params = params.unwrap_or_default();
@@ -507,7 +516,7 @@ impl WasmRtcCall {
             .inspect(|()| log::info!("call: leave succeeded"))
             .map_err(|err| {
                 log::warn!("call: leave failed: {err}");
-                js_error(err)
+                error::rtc_error(err)
             })
     }
 }
@@ -551,7 +560,7 @@ pub fn reaction_catalog() -> Result<JsValue, JsError> {
                 .to_owned(),
         })
         .collect();
-    serde_wasm_bindgen::to_value(&catalogue).map_err(|err| JsError::new(&err.to_string()))
+    to_js(&catalogue).map_err(|err| JsError::new(&err.to_string()))
 }
 
 /// The sound asset to play for a reaction `name`: a catalogue entry's sound,

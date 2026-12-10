@@ -8,7 +8,8 @@
 //! ([`WasmRtcCall`]).
 //!
 //! The wiring is `matrix_rtc_call_sdk::attach_media`'s, shared with the FFI;
-//! frames, publishing, and constraints stay in livekit-js.
+//! frames and publishing stay in livekit-js. Constraints are the core's, as
+//! on the FFI, and reach livekit-js through the room handle.
 //! The shared `CallEngine` still owns roster reconciliation and the
 //! multi-focus connection pool; its actor runs on the JS microtask queue.
 
@@ -17,20 +18,25 @@ use std::time::Duration;
 
 use js_sys::{Function, Reflect};
 use matrix_rtc_call_sdk::{
-    AttachOptions, CallEngine, CallEvent, ConnectionState, FrameEncryptionDiagnostic,
-    Interruptions, MediaAttachment, Participant, StabilityConfig, UnableToDecrypt, attach_media,
-    livekit_flows,
+    AttachOptions, CallEngine, CallEvent, CallTile, ConnectionState, FrameEncryptionDiagnostic,
+    Interruptions, LocalState, MediaAttachment, Participant, StabilityConfig, TileId, TileKind,
+    TileRoster, UnableToDecrypt, attach_media, livekit_flows,
 };
 use matrix_rtc_core::compat::MembershipFormat;
 use matrix_rtc_core::{IdentitySubject, JoinedMembership, RtcIdentity, RtcIdentityMapper};
 use matrix_rtc_transport::keys::MediaKeyHandler;
 use matrix_rtc_transport::livekit::identity_mapper;
-use matrix_rtc_transport::{FrameEncryptionState, TransportConnection as _};
+use matrix_rtc_transport::{
+    Dimensions, FrameEncryptionState, MediaConstraints, QualityLimit, TransportConnection as _,
+    VideoDetail,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use wasm_bindgen::prelude::*;
 
-use super::transport::{JsFrameKeyRing, JsMediaTransport, JsTransportConnection, stream_kind_str};
+use super::transport::{
+    JsFrameKeyRing, JsMediaTransport, JsTransportConnection, parse_stream_kind, stream_kind_str,
+};
 use crate::WasmRtcCall;
 use crate::status::{WasmCallStatus, WasmSignallingHealth};
 use matrix_rtc_call::CallStatus;
@@ -127,16 +133,18 @@ impl WasmRtcCall {
     /// receive-only call;
     /// `delegate` is the object driving livekit-js (see the module docs of
     /// the transport for its required methods). The delegate may additionally
-    /// implement `onParticipants(roster)`, `onEvent(event)` and
-    /// `onStatus(status)` — the push half of the session, invoked from spawned
-    /// pumps for the life of the call. `onStatus` is called with the status
-    /// as it is first, and last with the call's end.
+    /// implement `onParticipants(roster)`, `onRoster(roster)`,
+    /// `onLocalState(state)`, `onEvent(event)`, `onStatus(status)` and
+    /// `onInterruptions(record)` — the push half of the session, invoked from
+    /// spawned pumps for the life of the call. `onRoster`, `onLocalState`,
+    /// `onStatus` and `onInterruptions` are called with the value as it is
+    /// first; `onStatus` last with the call's end.
     #[wasm_bindgen(js_name = connectMedia)]
     pub async fn connect_media(
         &self,
         #[wasm_bindgen(unchecked_param_type = "MediaSessionConfigIn")] config: JsValue,
         #[wasm_bindgen(unchecked_param_type = "MediaDelegate")] delegate: JsValue,
-    ) -> Result<WasmMediaSession, JsError> {
+    ) -> Result<WasmMediaSession, JsValue> {
         let config: WasmMediaSessionConfig = if config.is_undefined() || config.is_null() {
             WasmMediaSessionConfig::default()
         } else {
@@ -156,7 +164,8 @@ impl WasmRtcCall {
                 return Err(JsError::new(&format!(
                     "format {requested:?} disagrees with the mode this room was \
                      joined in ({compat:?}); set the mode on join and drop it here",
-                )));
+                ))
+                .into());
             }
         }
         if compat != MembershipFormat::Msc {
@@ -222,7 +231,7 @@ impl WasmRtcCall {
             },
         )
         .await
-        .map_err(|error| JsError::new(&error.to_string()))?;
+        .map_err(crate::error::attach_error)?;
 
         // Roster, event, and switch-complete delivery run as spawned pumps
         // owning their receivers, invoking the delegate's optional callbacks.
@@ -245,7 +254,7 @@ impl WasmRtcCall {
                         .iter()
                         .map(|participant| to_wasm_participant(&identities, participant))
                         .collect();
-                    match serde_wasm_bindgen::to_value(&roster) {
+                    match crate::to_js(&roster) {
                         Ok(roster) => {
                             let _ = on_participants.call1(&JsValue::NULL, &roster);
                         }
@@ -254,6 +263,28 @@ impl WasmRtcCall {
                 }
             });
         }
+        if let Some(on_roster) = delegate_callback(&delegate, "onRoster") {
+            let identities = identities.clone();
+            pump_watch(
+                engine.subscribe_tiles(),
+                on_roster,
+                "tile roster",
+                move |roster| WasmTileRoster::new(&identities, roster),
+            );
+        }
+        if let Some(on_local_state) = delegate_callback(&delegate, "onLocalState") {
+            let identities = identities.clone();
+            pump_watch(
+                engine.subscribe_local_state(),
+                on_local_state,
+                "local state",
+                move |state| {
+                    state
+                        .as_ref()
+                        .map(|state| WasmLocalState::new(&identities, state))
+                },
+            );
+        }
         if let Some(on_event) = delegate_callback(&delegate, "onEvent") {
             let mut events = events;
             wasm_bindgen_futures::spawn_local(async move {
@@ -261,7 +292,7 @@ impl WasmRtcCall {
                     match events.recv().await {
                         Ok(event) => {
                             let event = WasmCallEvent::from(event);
-                            match serde_wasm_bindgen::to_value(&event) {
+                            match crate::to_js(&event) {
                                 Ok(event) => {
                                     let _ = on_event.call1(&JsValue::NULL, &event);
                                 }
@@ -285,7 +316,7 @@ impl WasmRtcCall {
             wasm_bindgen_futures::spawn_local(async move {
                 while interruptions.changed().await.is_ok() {
                     let record = WasmInterruptions::from(interruptions.borrow_and_update().clone());
-                    match serde_wasm_bindgen::to_value(&record) {
+                    match crate::to_js(&record) {
                         Ok(record) => {
                             let _ = on_interruptions.call1(&JsValue::NULL, &record);
                         }
@@ -302,7 +333,7 @@ impl WasmRtcCall {
                 while status.changed().await.is_ok() {
                     let current = status.borrow_and_update().clone();
                     let ended = matches!(current, CallStatus::Ended { .. });
-                    match serde_wasm_bindgen::to_value(&WasmCallStatus::from(current)) {
+                    match crate::to_js(&WasmCallStatus::from(current)) {
                         Ok(value) => {
                             let _ = on_status.call1(&JsValue::NULL, &value);
                         }
@@ -325,6 +356,32 @@ impl WasmRtcCall {
     }
 }
 
+/// Calls `callback` with the watched value as it is now, then after each
+/// change, for as long as the sender lives: a pump owning its receiver, so it
+/// borrows nothing from the session.
+fn pump_watch<T, W>(
+    mut receiver: watch::Receiver<T>,
+    callback: Function,
+    what: &'static str,
+    convert: impl Fn(&T) -> W + 'static,
+) where
+    T: 'static,
+    W: Serialize,
+{
+    receiver.mark_changed();
+    wasm_bindgen_futures::spawn_local(async move {
+        while receiver.changed().await.is_ok() {
+            let value = convert(&receiver.borrow_and_update());
+            match crate::to_js(&value) {
+                Ok(value) => {
+                    let _ = callback.call1(&JsValue::NULL, &value);
+                }
+                Err(error) => log::warn!("media: {what} did not serialize: {error}"),
+            }
+        }
+    });
+}
+
 /// An optional delegate callback, by name.
 fn delegate_callback(delegate: &JsValue, name: &str) -> Option<Function> {
     Reflect::get(delegate, &JsValue::from_str(name))
@@ -339,7 +396,8 @@ fn delegate_callback(delegate: &JsValue, name: &str) -> Option<Function> {
 /// `room.getParticipantByIdentity(rtc_identity)`.
 ///
 /// Roster changes, call events and the call's status arrive through the
-/// delegate's `onParticipants` / `onEvent` / `onStatus` callbacks, registered at
+/// delegate's `onParticipants` / `onRoster` / `onLocalState` / `onEvent` /
+/// `onStatus` / `onInterruptions` callbacks, registered at
 /// [`WasmRtcCall::connect_media`] time.
 ///
 /// Ends with the call; [`WasmMediaSession::disconnect`] ends it while staying
@@ -367,14 +425,14 @@ struct RosterIdentities {
 }
 
 impl RosterIdentities {
-    fn identity(&self, participant: &Participant) -> Option<RtcIdentity> {
-        if participant.is_local {
+    fn identity_of(&self, member_id: &str, is_local: bool) -> Option<RtcIdentity> {
+        if is_local {
             return Some(RtcIdentity::Single(self.own_identity.clone()));
         }
         let memberships = self.memberships.borrow();
         let membership = memberships
             .iter()
-            .find(|membership| membership.member_id == participant.member_id)?;
+            .find(|membership| membership.member_id == member_id)?;
         (self.mapper)(&IdentitySubject {
             user_id: &membership.sender,
             device_id: membership.origin.sender_device_id(),
@@ -382,10 +440,110 @@ impl RosterIdentities {
             transports: &membership.transports,
         })
     }
+
+    /// Every livekit-js identity the member may hold: see `rtc_identities` on
+    /// [`WasmParticipant`].
+    fn candidates(&self, member_id: &str, is_local: bool) -> Vec<String> {
+        self.identity_of(member_id, is_local)
+            .iter()
+            .flat_map(|identity| identity.candidates().map(str::to_owned))
+            .collect()
+    }
 }
 
 #[wasm_bindgen]
 impl WasmMediaSession {
+    /// The tile roster: every remote tile in rank order, with full records
+    /// for the declared detail window (all of them until one is declared).
+    /// Our own tile is not in it: see [`Self::local_state`].
+    #[wasm_bindgen(unchecked_return_type = "RtcTileRoster")]
+    pub fn roster(&self) -> Result<JsValue, JsError> {
+        crate::to_js(&WasmTileRoster::new(&self.identities, &self.engine.tiles()))
+            .map_err(|err| JsError::new(&err.to_string()))
+    }
+
+    /// Our own tile and whether we share our screen; `null` until our own
+    /// membership is on the roster.
+    #[wasm_bindgen(js_name = localState, unchecked_return_type = "RtcLocalState | null")]
+    pub fn local_state(&self) -> Result<JsValue, JsError> {
+        let state = self
+            .engine
+            .local_state()
+            .map(|state| WasmLocalState::new(&self.identities, &state));
+        crate::to_js(&state).map_err(|err| JsError::new(&err.to_string()))
+    }
+
+    /// Declares which tiles get full records in the roster: ranks
+    /// `[offset, offset + len)`, plus `also` wherever those rank (a tile
+    /// shown full screen, say). Declare what you compose, not what is
+    /// visible. The default is everything.
+    #[wasm_bindgen(js_name = setDetailWindow)]
+    pub fn set_detail_window(
+        &self,
+        offset: u32,
+        len: u32,
+        #[wasm_bindgen(unchecked_param_type = "RtcTileId[] | undefined")] also: JsValue,
+    ) -> Result<(), JsError> {
+        let also: Vec<WasmTileId> = if also.is_undefined() || also.is_null() {
+            Vec::new()
+        } else {
+            serde_wasm_bindgen::from_value(also)
+                .map_err(|err| JsError::new(&format!("invalid tile ids: {err}")))?
+        };
+        self.engine
+            .set_detail_window(offset, len, also.into_iter().map(TileId::from));
+        Ok(())
+    }
+
+    /// How one stream of one member is received: `{ enabled?, visible?,
+    /// detail? }`, each defaulting to receiving it all. `visible: false`
+    /// pauses it (subscribed, nothing sent, resumes at once); `enabled:
+    /// false` releases it; `detail` asks for the size it is drawn at
+    /// (`{ type: "dimensions", width, height }`, device pixels) or a quality
+    /// (`{ type: "quality", limit }`). Debounced, kept for the member's life,
+    /// and applied again whenever the stream appears, so it may be set before
+    /// it exists. Through the room handle's `applyConstraints`: a page whose
+    /// handle has none receives everything as before.
+    #[wasm_bindgen(js_name = setConstraints)]
+    pub fn set_constraints(
+        &self,
+        member_id: String,
+        #[wasm_bindgen(unchecked_param_type = "RtcStreamKind")] kind: String,
+        #[wasm_bindgen(unchecked_param_type = "MediaConstraintsIn")] constraints: JsValue,
+    ) -> Result<(), JsError> {
+        let kind = parse_stream_kind(&kind)
+            .ok_or_else(|| JsError::new(&format!("unknown stream kind {kind:?}")))?;
+        let constraints: WasmMediaConstraintsIn = serde_wasm_bindgen::from_value(constraints)
+            .map_err(|err| JsError::new(&format!("invalid constraints: {err}")))?;
+        self.engine
+            .set_constraints(member_id, kind, constraints.into());
+        Ok(())
+    }
+
+    /// Whether other members' video is received (055): `false` pauses every
+    /// remote camera and screen share, now and as they come, whatever their
+    /// own constraints say; audio is untouched. `true` returns each to its
+    /// own constraints. Through the room handle's `setReceiveVideo`.
+    #[wasm_bindgen(js_name = setReceiveVideo)]
+    pub fn set_receive_video(&self, receive: bool) {
+        self.engine.set_receive_video(receive);
+    }
+
+    /// The last [`Self::set_receive_video`]; `true` until the first.
+    #[wasm_bindgen(getter, js_name = receivesVideo)]
+    pub fn receives_video(&self) -> bool {
+        self.engine.receives_video()
+    }
+
+    /// Ranks tiles by what members are doing only past `tiles` remote tiles;
+    /// at or below it they keep join order, heroes first, so a small call
+    /// does not shuffle. A hint: what fits on screen is a good value. The
+    /// default, 0, always ranks.
+    #[wasm_bindgen(js_name = setRankingThreshold)]
+    pub fn set_ranking_threshold(&self, tiles: u32) {
+        self.engine.set_ranking_threshold(tiles);
+    }
+
     /// The current roster. `rtc_identity` is the livekit-js participant
     /// identity, when derivable.
     #[wasm_bindgen(unchecked_return_type = "RtcParticipant[]")]
@@ -396,13 +554,13 @@ impl WasmMediaSession {
             .iter()
             .map(|participant| to_wasm_participant(&self.identities, participant))
             .collect();
-        serde_wasm_bindgen::to_value(&roster).map_err(|err| JsError::new(&err.to_string()))
+        crate::to_js(&roster).map_err(|err| JsError::new(&err.to_string()))
     }
 
     /// What is interrupting the call now, cause by cause (034 R38).
     #[wasm_bindgen(unchecked_return_type = "RtcInterruptions")]
     pub fn interruptions(&self) -> Result<JsValue, JsError> {
-        serde_wasm_bindgen::to_value(&WasmInterruptions::from(self.engine.interruptions()))
+        crate::to_js(&WasmInterruptions::from(self.engine.interruptions()))
             .map_err(|err| JsError::new(&err.to_string()))
     }
 
@@ -450,13 +608,9 @@ fn to_wasm_participant(
     identities: &RosterIdentities,
     participant: &Participant,
 ) -> WasmParticipant {
-    // Derived as `remote_identity` derives it: `None` when the member cannot
+    // Derived as `remote_identity` derives it: none when the member cannot
     // be reached on the media plane either.
-    let identity = identities.identity(participant);
-    let rtc_identities: Vec<String> = identity
-        .iter()
-        .flat_map(|identity| identity.candidates().map(str::to_owned))
-        .collect();
+    let rtc_identities = identities.candidates(&participant.member_id, participant.is_local);
     WasmParticipant {
         member_id: participant.member_id.clone(),
         user_id: participant.user_id.clone(),
@@ -520,6 +674,209 @@ impl From<Interruptions> for WasmInterruptions {
             members_unreachable: record.members_unreachable,
             unable_to_decrypt: record.unable_to_decrypt,
             unmappable: record.unmappable,
+        }
+    }
+}
+
+/// `MediaConstraintsIn` in `ts_types`.
+#[derive(Deserialize)]
+struct WasmMediaConstraintsIn {
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default = "yes")]
+    visible: bool,
+    #[serde(default)]
+    detail: WasmVideoDetailIn,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Default, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WasmVideoDetailIn {
+    #[default]
+    Auto,
+    Dimensions {
+        width: u32,
+        height: u32,
+    },
+    Quality {
+        limit: WasmQualityLimit,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WasmQualityLimit {
+    Low,
+    Medium,
+    High,
+}
+
+impl From<WasmMediaConstraintsIn> for MediaConstraints {
+    fn from(constraints: WasmMediaConstraintsIn) -> Self {
+        Self {
+            enabled: constraints.enabled,
+            visible: constraints.visible,
+            detail: match constraints.detail {
+                WasmVideoDetailIn::Auto => VideoDetail::Auto,
+                WasmVideoDetailIn::Dimensions { width, height } => {
+                    VideoDetail::Dimensions(Dimensions { width, height })
+                }
+                WasmVideoDetailIn::Quality { limit } => VideoDetail::Quality(match limit {
+                    WasmQualityLimit::Low => QualityLimit::Low,
+                    WasmQualityLimit::Medium => QualityLimit::Medium,
+                    WasmQualityLimit::High => QualityLimit::High,
+                }),
+            },
+        }
+    }
+}
+
+/// `RtcTileKind` in `ts_types`.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WasmTileKind {
+    Person,
+    ScreenShare,
+}
+
+impl From<TileKind> for WasmTileKind {
+    fn from(kind: TileKind) -> Self {
+        match kind {
+            TileKind::Person => Self::Person,
+            TileKind::ScreenShare => Self::ScreenShare,
+        }
+    }
+}
+
+impl From<WasmTileKind> for TileKind {
+    fn from(kind: WasmTileKind) -> Self {
+        match kind {
+            WasmTileKind::Person => Self::Person,
+            WasmTileKind::ScreenShare => Self::ScreenShare,
+        }
+    }
+}
+
+/// `RtcTileId` in `ts_types`.
+#[derive(Serialize, Deserialize)]
+struct WasmTileId {
+    member_id: String,
+    kind: WasmTileKind,
+}
+
+impl From<&TileId> for WasmTileId {
+    fn from(id: &TileId) -> Self {
+        Self {
+            member_id: id.member_id.clone(),
+            kind: id.kind.into(),
+        }
+    }
+}
+
+impl From<WasmTileId> for TileId {
+    fn from(id: WasmTileId) -> Self {
+        Self {
+            member_id: id.member_id,
+            kind: id.kind.into(),
+        }
+    }
+}
+
+/// `RtcTileRef` in `ts_types`.
+#[derive(Serialize)]
+struct WasmTileRef {
+    id: WasmTileId,
+    user_id: String,
+    hero: bool,
+}
+
+/// `RtcCallTile` in `ts_types`.
+#[derive(Serialize)]
+struct WasmCallTile {
+    member_id: String,
+    kind: WasmTileKind,
+    user_id: String,
+    device_id: Option<String>,
+    hero: bool,
+    has_video: bool,
+    microphone_muted: bool,
+    speaking: bool,
+    hand_raised_at_ms: Option<u64>,
+    hand_raised_position: Option<u32>,
+    joined_at_ms: Option<u64>,
+    connection: &'static str,
+    unable_to_decrypt: Option<&'static str>,
+    /// As on [`WasmParticipant`]: the join keys for the tile's livekit-js
+    /// tracks.
+    rtc_identities: Vec<String>,
+}
+
+impl WasmCallTile {
+    fn new(identities: &RosterIdentities, tile: &CallTile, is_local: bool) -> Self {
+        Self {
+            member_id: tile.member_id.clone(),
+            kind: tile.kind.into(),
+            user_id: tile.user_id.clone(),
+            device_id: tile.device_id.clone(),
+            hero: tile.hero,
+            has_video: tile.has_video,
+            microphone_muted: tile.microphone_muted,
+            speaking: tile.speaking,
+            hand_raised_at_ms: tile.hand_raised_at_ms,
+            hand_raised_position: tile.hand_raised_position,
+            joined_at_ms: tile.joined_at_ms,
+            connection: connection_str(tile.connection),
+            unable_to_decrypt: tile.unable_to_decrypt.map(unable_to_decrypt_str),
+            rtc_identities: identities.candidates(&tile.member_id, is_local),
+        }
+    }
+}
+
+/// `RtcTileRoster` in `ts_types`.
+#[derive(Serialize)]
+struct WasmTileRoster {
+    order: Vec<WasmTileRef>,
+    detail: Vec<WasmCallTile>,
+}
+
+impl WasmTileRoster {
+    fn new(identities: &RosterIdentities, roster: &TileRoster) -> Self {
+        Self {
+            order: roster
+                .order
+                .iter()
+                .map(|tile| WasmTileRef {
+                    id: (&tile.id).into(),
+                    user_id: tile.user_id.clone(),
+                    hero: tile.hero,
+                })
+                .collect(),
+            // The roster holds remote tiles only.
+            detail: roster
+                .detail
+                .iter()
+                .map(|tile| WasmCallTile::new(identities, tile, false))
+                .collect(),
+        }
+    }
+}
+
+/// `RtcLocalState` in `ts_types`.
+#[derive(Serialize)]
+struct WasmLocalState {
+    tile: WasmCallTile,
+    is_screen_sharing: bool,
+}
+
+impl WasmLocalState {
+    fn new(identities: &RosterIdentities, state: &LocalState) -> Self {
+        Self {
+            tile: WasmCallTile::new(identities, &state.tile, true),
+            is_screen_sharing: state.is_screen_sharing,
         }
     }
 }
