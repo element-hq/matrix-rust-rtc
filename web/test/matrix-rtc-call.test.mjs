@@ -29,6 +29,7 @@ const RoomEvent = {
   ParticipantConnected: 'participantConnected',
   ParticipantDisconnected: 'participantDisconnected',
   TrackSubscribed: 'trackSubscribed',
+  TrackPublished: 'trackPublished',
   TrackUnsubscribed: 'trackUnsubscribed',
   LocalTrackPublished: 'localTrackPublished',
   LocalTrackUnpublished: 'localTrackUnpublished',
@@ -57,9 +58,13 @@ function fakeLivekit() {
       this.disconnected = false;
       instances.push(this);
     }
+    // Every handler of an event, as livekit-js's emitter calls them.
     on(event, handler) {
-      this.handlers.set(event, handler);
+      this.handlers.set(event, [...(this.handlers.get(event) ?? []), handler]);
       return this;
+    }
+    get remoteParticipants() {
+      return this.remotes;
     }
     async connect(url, token) {
       this.url = url;
@@ -75,7 +80,7 @@ function fakeLivekit() {
       return this.remotes.get(identity);
     }
     emit(event, ...args) {
-      this.handlers.get(event)?.(...args);
+      for (const handler of this.handlers.get(event) ?? []) handler(...args);
     }
   }
   class BaseKeyProvider {
@@ -89,7 +94,13 @@ function fakeLivekit() {
   }
   const createKeyMaterialFromBuffer = async (buffer) => ({ fakeKeyFor: buffer.byteLength });
   return {
-    module: { Room: FakeRoom, RoomEvent, BaseKeyProvider, createKeyMaterialFromBuffer },
+    module: {
+      Room: FakeRoom,
+      RoomEvent,
+      BaseKeyProvider,
+      createKeyMaterialFromBuffer,
+      VideoQuality: { LOW: 0, MEDIUM: 1, HIGH: 2 },
+    },
     instances,
   };
 }
@@ -277,6 +288,112 @@ describe('MatrixRtcCall over a mocked livekit-client', () => {
     expect(unsubscribed).toBe(true);
     const entry = call.participants().find((p) => p.member_id === 'peer-member-1');
     expect(entry.streams ?? []).toHaveLength(0);
+
+    await call.disconnect();
+  }, 20000);
+
+  it('applies the core\'s constraints to livekit publications, and holds video back on request', async () => {
+    if (!existsSync(nodeBindingUrl)) return;
+    const bindings = await import(nodeBindingUrl);
+    const host = mockBackendHost({
+      userId: USER_ID,
+      deviceId: DEVICE_ID,
+      slots: [openSlotEvent(SLOT_ID)],
+      members: [USER_ID, '@peer:example.org'],
+    });
+    const client = new bindings.WasmRtcClient(host);
+    const rtcRoom = await client.room(ROOM_ID, undefined);
+    const rtcCall = await rtcRoom.joinCall({
+      application_slot_id: APPLICATION_SLOT_ID,
+      transport: { kind: 'publish', url: OWN_FOCUS },
+    });
+    host._sink(ROOM_ID).onStickyEvents([
+      memberEventIn({ sender: USER_ID, deviceId: DEVICE_ID, memberId: rtcCall.memberId, slotId: SLOT_ID, focus: OWN_FOCUS }),
+      memberEventIn({
+        sender: '@peer:example.org',
+        deviceId: 'PEERDEVICE',
+        memberId: 'peer-member-1',
+        slotId: SLOT_ID,
+        focus: OWN_FOCUS,
+      }),
+    ]);
+    const { module: livekit, instances } = fakeLivekit();
+    const call = new MatrixRtcCall({
+      call: rtcCall,
+      livekit,
+      fetchJson: () =>
+        Promise.resolve({ status: 200, body: JSON.stringify({ jwt: 'the-jwt', url: OWN_FOCUS }) }),
+    });
+    const statuses = [];
+    const interruptions = [];
+    const rosters = [];
+    call.onStatus = (status) => statuses.push(status);
+    call.onInterruptions = (record) => interruptions.push(record);
+    call.onRoster = (roster) => rosters.push(roster);
+    await call.connect({ own_reconnect_budget_ms: 30_000 });
+    await waitFor(() => call.ownRoom, 'the own room to be connected');
+    const room = instances[0];
+    // The push half reaches the page, each first as it is.
+    await waitFor(() => statuses.length && interruptions.length && rosters.length, 'the pushes');
+    expect(interruptions[0].own_membership_lapsed).toBe(false);
+    const peer = await waitFor(
+      () => call.participants().find((p) => p.member_id === 'peer-member-1'),
+      'the peer on the roster',
+    );
+
+    // A camera publication, recording what is asked of it.
+    const asked = [];
+    const publication = (source) => ({
+      source,
+      isDesired: false,
+      isSubscribed: false,
+      setSubscribed(subscribed) {
+        this.isDesired = subscribed;
+        asked.push(['subscribed', source, subscribed]);
+      },
+      setEnabled: (enabled) => asked.push(['enabled', source, enabled]),
+      setVideoDimensions: (size) => asked.push(['dimensions', source, size]),
+      setVideoQuality: (quality) => asked.push(['quality', source, quality]),
+    });
+    const camera = publication('camera');
+    const participant = new FakeParticipant(peer.rtc_identity);
+    participant.trackPublications = new Map([['camera', camera]]);
+    room.remotes.set(peer.rtc_identity, participant);
+
+    // Asked before the track is subscribed: held, then applied once it is.
+    call.session.setConstraints('peer-member-1', 'camera', {
+      detail: { type: 'dimensions', width: 480, height: 360 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(asked.filter(([what]) => what !== 'subscribed')).toEqual([]);
+    camera.isSubscribed = true;
+    room.emit(RoomEvent.TrackSubscribed, {}, camera, participant);
+    expect(asked.filter(([what]) => what !== 'subscribed')).toEqual([
+      ['enabled', 'camera', true],
+      ['dimensions', 'camera', { width: 480, height: 360 }],
+    ]);
+
+    // Scrolled away: paused, the size left as it was. (The pool may first
+    // apply the last constraints again, as the stream started.)
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    asked.length = 0;
+    call.session.setConstraints('peer-member-1', 'camera', { visible: false });
+    await waitFor(() => asked.length > 0, 'the pause');
+    expect(asked).toEqual([['enabled', 'camera', false]]);
+
+    // No video received: a screen share published now is not subscribed.
+    call.session.setReceiveVideo(false);
+    expect(call.session.receivesVideo).toBe(false);
+    // The engine hands it to the room on its own queue.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    asked.length = 0;
+    const screen = publication('screen_share');
+    participant.trackPublications.set('screen_share', screen);
+    room.emit(RoomEvent.TrackPublished, screen, participant);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(asked).toEqual([]);
+    call.session.setReceiveVideo(true);
+    await waitFor(() => screen.isDesired, 'the screen share subscribed once video is received');
 
     await call.disconnect();
   }, 20000);

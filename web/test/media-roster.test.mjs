@@ -37,6 +37,10 @@ function fakeDelegate() {
     localKeyIndexes: [],
     events: [],
     rosters: [],
+    tileRosters: [],
+    localStates: [],
+    constraints: [],
+    receiveVideo: [],
     closed: 0,
   };
   const delegate = {
@@ -55,6 +59,12 @@ function fakeDelegate() {
           log.closed += 1;
           return Promise.resolve();
         },
+        applyConstraints: (identity, kind, constraints) => {
+          log.constraints.push({ connectionKey: request.connectionKey, identity, kind, constraints });
+        },
+        setReceiveVideo: (receive) => {
+          log.receiveVideo.push(receive);
+        },
       });
     },
     setKey: (identity, index, key) => {
@@ -69,6 +79,12 @@ function fakeDelegate() {
     },
     onParticipants: (roster) => {
       log.rosters.push(roster);
+    },
+    onRoster: (roster) => {
+      log.tileRosters.push(roster);
+    },
+    onLocalState: (state) => {
+      log.localStates.push(state);
     },
   };
   return { delegate, log };
@@ -170,7 +186,9 @@ describe('web media roster over a fake transport delegate', () => {
     expect(me.rtc_identity).toBe(session.ownRtcIdentity());
     expect(peer.is_local).toBe(false);
     expect(peer.connection).toBe('connected');
-    expect(peer.unable_to_decrypt ?? null).toBe(null);
+    // `null`, as declared, not left out.
+    expect(peer.unable_to_decrypt).toBe(null);
+    expect(peer.hand_raised_position).toBe(null);
     expect(peer.rtc_identity).not.toBe('@peer:example.org:PEERDEVICE');
     expect(peer.rtc_identity).toMatch(/^[A-Za-z0-9+/]{43}$/);
     expect(me.rtc_identity).toMatch(/^[A-Za-z0-9+/]{43}$/);
@@ -207,6 +225,72 @@ describe('web media roster over a fake transport delegate', () => {
     });
     expect(streamEvents[1].type).toBe('stream_muted');
     expect(log.rosters.length).toBeGreaterThan(0);
+
+    // The tile roster: the remote tiles in rank order, full records for all
+    // of them until a window is declared, our own tile beside it.
+    const tiles = await waitFor(() => {
+      const current = session.roster();
+      return current.order.length === 2 ? current : null;
+    }, 'two remote tiles');
+    expect(tiles.order.map((tile) => tile.id.kind)).toEqual(['person', 'person']);
+    expect(tiles.order.map((tile) => tile.id.member_id).sort()).toEqual(['far-member-1', 'peer-member-1']);
+    expect(tiles.detail.map((tile) => tile.member_id)).toEqual(tiles.order.map((tile) => tile.id.member_id));
+    const peerTile = tiles.detail.find((tile) => tile.member_id === 'peer-member-1');
+    expect(peerTile).toMatchObject({
+      user_id: '@peer:example.org',
+      hero: false,
+      has_video: false,
+      connection: 'connected',
+      rtc_identities: peer.rtc_identities,
+    });
+    expect(peerTile.unable_to_decrypt).toBe(null);
+    const local = await waitFor(() => session.localState(), 'our own tile');
+    expect(local.tile).toMatchObject({ member_id: memberId, kind: 'person', rtc_identities: [me.rtc_identity] });
+    expect(local.is_screen_sharing).toBe(false);
+    // Pushed too, first as it was.
+    await waitFor(() => log.tileRosters.some((roster) => roster.order.length === 2), 'onRoster');
+    await waitFor(() => log.localStates.some((state) => state !== null), 'onLocalState');
+
+    // A window of one: the order stays whole, one record, plus `also`.
+    const [first, second] = tiles.order;
+    session.setDetailWindow(0, 1);
+    await waitFor(() => session.roster().detail.length === 1, 'a one-tile window');
+    expect(session.roster().order).toHaveLength(2);
+    expect(session.roster().detail[0].member_id).toBe(first.id.member_id);
+    session.setDetailWindow(0, 1, [second.id]);
+    await waitFor(() => session.roster().detail.length === 2, 'the window plus `also`');
+    expect(() => session.setDetailWindow(0, 1, [{ member_id: 'x', kind: 'nonsense' }])).toThrow(/invalid tile ids/);
+    session.setRankingThreshold(4);
+
+    // Constraints reach the room handle of the connection serving the
+    // member, under its livekit-js identity, resolved.
+    session.setConstraints('peer-member-1', 'camera', {
+      visible: true,
+      detail: { type: 'dimensions', width: 480, height: 360 },
+    });
+    const applied = await waitFor(() => log.constraints.at(-1), 'the constraints applied');
+    expect(applied).toEqual({
+      connectionKey: ownKey,
+      identity: peer.rtc_identity,
+      kind: 'camera',
+      constraints: { demand: 'active', detail: { type: 'dimensions', width: 480, height: 360 } },
+    });
+    session.setConstraints('peer-member-1', 'camera', { visible: false });
+    await waitFor(() => log.constraints.at(-1).constraints.demand === 'paused', 'the pause');
+    expect(() => session.setConstraints('peer-member-1', 'nonsense', {})).toThrow(/unknown stream kind/);
+    expect(() =>
+      session.setConstraints('peer-member-1', 'camera', { detail: { type: 'huge' } }),
+    ).toThrow(/invalid constraints/);
+
+    // The call-wide switch reaches every room, and wins over the stream's own.
+    expect(session.receivesVideo).toBe(true);
+    session.setReceiveVideo(false);
+    expect(session.receivesVideo).toBe(false);
+    await waitFor(() => log.receiveVideo.includes(false), 'setReceiveVideo(false) on the handles');
+    session.setConstraints('peer-member-1', 'camera', { visible: true });
+    await waitFor(() => log.constraints.length >= 3, 'the constraints applied again');
+    expect(log.constraints.at(-1).constraints.demand).toBe('paused');
+    session.setReceiveVideo(true);
 
     // A transport-level leave is diagnostics, never roster truth.
     sink.remoteLeft(peer.rtc_identity);
