@@ -217,9 +217,9 @@ impl OwnFocusTransport for LiveKitMediaTransport {
                     auto_subscribe: self.auto_subscribe,
                     config: Mutex::new(config),
                     token: Mutex::new(None),
+                    installs: Mutex::new(0),
                 },
                 wanted: Mutex::new(Default::default()),
-                installs: Mutex::new(0),
                 source_sizes: Mutex::new(Default::default()),
                 receive_video: AtomicBool::new(true),
                 desired: Mutex::new(Default::default()),
@@ -312,9 +312,6 @@ struct ConnectionShared {
     /// The remote identities this connection subscribes to
     /// ([`TransportConnection::set_wanted`]); nobody until the pool says.
     wanted: Mutex<std::collections::HashSet<String>>,
-    /// Bumped by every take-over, under which a connected room is installed:
-    /// a reconnect that started before one is abandoned (034 R25).
-    installs: Mutex<u64>,
     /// Each remote video publication's full size, by track sid, as the
     /// publisher announced it: livekit overwrites `dimension()` with the last
     /// size we asked for, so it is read before our first request. One entry
@@ -355,6 +352,10 @@ struct Connector {
     config: Mutex<LiveKitTransportConfig>,
     /// The token the last connect used, reused until the SFU rejects it.
     token: Mutex<Option<SfuToken>>,
+    /// Bumped by every take-over, under which a connected room is installed
+    /// and `config` and `token` are replaced: a reconnect or token request
+    /// that started before one is abandoned (034 R25). Locked before `token`.
+    installs: Mutex<u64>,
 }
 
 impl Connector {
@@ -363,10 +364,19 @@ impl Connector {
         if let Some(token) = cached.filter(|_| !fresh) {
             return Ok(token);
         }
+        let started = *self.installs.lock().expect("installs mutex poisoned");
         let config = self.config.lock().expect("config mutex poisoned").clone();
         let acquired = acquire_token(&self.http, &config, self.backend.as_ref())
             .await
             .map_err(classify_token_error)?;
+        // A take-over meanwhile moved the handle to another focus, token
+        // included: this one is for the focus it left, and is not kept.
+        let installs = self.installs.lock().expect("installs mutex poisoned");
+        if *installs != started {
+            return Err(TransportError::Closed(
+                "abandoned: the handle took another connection over".into(),
+            ));
+        }
         *self.token.lock().expect("token mutex poisoned") = Some(acquired.clone());
         Ok(acquired)
     }
@@ -683,11 +693,7 @@ impl TransportConnection for LiveKitTransportConnection {
         fresh_token: bool,
     ) -> Result<UnboundedReceiver<ConnectionEvent>, TransportError> {
         let connector = &self.shared.connector;
-        let started = *self
-            .shared
-            .installs
-            .lock()
-            .expect("installs mutex poisoned");
+        let started = *connector.installs.lock().expect("installs mutex poisoned");
         let token = connector.token(fresh_token).await?;
         let connection = LiveKitSession::connect_with_options(
             &token,
@@ -704,11 +710,7 @@ impl TransportConnection for LiveKitTransportConnection {
 
         let session = Arc::new(connection.session);
         let previous = {
-            let installs = self
-                .shared
-                .installs
-                .lock()
-                .expect("installs mutex poisoned");
+            let installs = connector.installs.lock().expect("installs mutex poisoned");
             if *installs != started {
                 drop(installs);
                 close_room(session);
@@ -771,13 +773,9 @@ impl TransportConnection for LiveKitTransportConnection {
             config.target.describe()
         );
         let previous = {
-            let mut installs = self
-                .shared
-                .installs
-                .lock()
-                .expect("installs mutex poisoned");
-            *installs += 1;
             let connector = &self.shared.connector;
+            let mut installs = connector.installs.lock().expect("installs mutex poisoned");
+            *installs += 1;
             *connector.config.lock().expect("config mutex poisoned") = config;
             *connector.token.lock().expect("token mutex poisoned") = token;
             self.shared.session.send_replace(Some(session.clone()))
