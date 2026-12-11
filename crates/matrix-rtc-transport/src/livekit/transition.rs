@@ -46,9 +46,6 @@ pub fn identity_for_both(
 #[derive(Debug, Default)]
 pub struct FlowChoice {
     flows: LiveKitFlows,
-    /// The SFU we publish on and our target there, once chosen: a subscription
-    /// to that SFU reuses it, whatever its flow (R14).
-    own: Mutex<Option<(String, LiveKitTarget)>>,
     /// Servers whose `get_token` failed us: their SFUs are subscribed through
     /// `/sfu/get` for the rest of the call (R13).
     get_token_failed: Mutex<HashSet<String>>,
@@ -65,36 +62,28 @@ impl FlowChoice {
     /// The target we publish on `transport` through: `get_token` when the
     /// join allowed it (R8), `/sfu/get` otherwise (R7).
     pub fn own_target(&self, transport: &LiveKitTransport, own_user_id: &str) -> LiveKitTarget {
-        let target = match transport.url() {
+        match transport.url() {
             Some(url) if names_both(transport) && self.flows.get_token => LiveKitTarget::CsApi {
                 url: url.to_owned(),
                 server_name: transport.sfu_server_name(own_user_id).to_owned(),
             },
             _ => LiveKitTarget::for_transport(transport, own_user_id),
-        };
-        if let Some(url) = transport.url() {
-            *self.own.lock().expect("flow choice poisoned") =
-                Some((url.to_owned(), target.clone()));
         }
-        target
     }
 
     /// The target we subscribe to `publisher_user_id`'s `transport` through:
-    /// our own connection when it is on that SFU (R14), else `get_token` when
-    /// the join settled on it and the SFU's server has not failed us (R13),
-    /// else the flow the transport's shape selects.
+    /// `get_token` when the join settled on it and the SFU's server has not
+    /// failed us (R13), else the flow the transport's shape selects.
+    ///
+    /// A transport whose `url` is our own SFU's gets its own target, and so
+    /// its own token, like any other (067 R17): whether it leads to our
+    /// connection is the token's to say, never the address's (067 R11). Our
+    /// media still goes out only on our own handle (R14).
     pub fn subscribe_target(
         &self,
         transport: &LiveKitTransport,
         publisher_user_id: &str,
     ) -> LiveKitTarget {
-        let own = self.own.lock().expect("flow choice poisoned");
-        if let (Some(url), Some((own_url, own_target))) = (transport.url(), own.as_ref())
-            && url == own_url
-        {
-            return own_target.clone();
-        }
-        drop(own);
         if let Some(url) = transport.url()
             && names_both(transport)
             && self.flows.get_token
@@ -195,22 +184,34 @@ mod tests {
         );
     }
 
-    /// R13; R14 for our own SFU.
+    /// R13; and 067 R17: a peer transport on our own SFU's `url` gets its own
+    /// target, so its own token, which alone says whether it is our
+    /// connection.
     #[test]
-    fn peers_are_subscribed_through_get_token_except_on_our_own_connection() {
+    fn peers_are_subscribed_through_get_token_on_our_own_sfu_too() {
         let flows = choice(true);
         let own = flows.own_target(&both("wss://a", "https://jwt.a"), ME);
+        assert_eq!(own, cs_api("wss://a", "a.org"));
         assert_eq!(
             flows.subscribe_target(&both("wss://b", "https://jwt.b"), PEER),
             cs_api("wss://b", "b.org")
         );
         assert_eq!(
             flows.subscribe_target(&both("wss://a", "https://jwt.a"), PEER),
-            own
+            cs_api("wss://a", "b.org")
         );
         assert_eq!(
             flows.subscribe_target(&LiveKitTransport::sfu("wss://a"), PEER),
-            own
+            cs_api("wss://a", "b.org")
+        );
+        // Publishing through `/sfu/get`, a peer naming only our SFU's `url`
+        // is no longer keyed onto our connection by its address.
+        let flows = choice(false);
+        let own = flows.own_target(&both("wss://a", "https://jwt.a"), ME);
+        assert_eq!(own, sfu_get("https://jwt.a"));
+        assert_eq!(
+            flows.subscribe_target(&LiveKitTransport::sfu("wss://a"), PEER),
+            cs_api("wss://a", "b.org")
         );
     }
 
