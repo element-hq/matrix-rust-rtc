@@ -53,6 +53,17 @@ pub enum ConnectionState {
     Unreachable,
 }
 
+/// The connection a token is for (067): the SFU address the token is
+/// presented to, and the room and participant identity it contains. Two are
+/// the same connection only when all three are equal as strings; nothing is
+/// normalised (R4, R5, R6).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ResolvedConnection {
+    pub sfu: String,
+    pub room: String,
+    pub identity: String,
+}
+
 /// Whether a participant's frames are encrypting and decrypting cleanly.
 ///
 /// Reported per participant rather than per stream: the transport's frame

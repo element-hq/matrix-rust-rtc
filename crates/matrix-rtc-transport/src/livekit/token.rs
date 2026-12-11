@@ -24,9 +24,12 @@
 //! carries our OpenID token, so it is only built for an `https` service, or an
 //! `http` one on a loopback host: the same rule as a browser's secure context.
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
-use matrix_rtc_core::{OpenIdToken, SecretString};
+use matrix_rtc_core::{ExposeSecret, OpenIdToken, SecretString};
+
+use crate::ResolvedConnection;
 
 /// A token to connect with: the JWT and the SFU URL it is for.
 #[derive(Clone, Debug, Deserialize)]
@@ -35,6 +38,42 @@ pub struct SfuToken {
     pub jwt: SecretString,
     /// WebSocket URL of the LiveKit SFU to connect to for this slot.
     pub url: String,
+}
+
+/// The claims of a LiveKit JWT that say which connection it makes.
+#[derive(Deserialize)]
+struct TokenClaims {
+    /// The participant identity.
+    sub: Option<String>,
+    video: Option<VideoGrant>,
+}
+
+#[derive(Deserialize)]
+struct VideoGrant {
+    room: Option<String>,
+}
+
+impl SfuToken {
+    /// The connection this token is for (067): the SFU it is presented to,
+    /// and the room (`video.room`) and identity (`sub`) in its payload.
+    /// `None` when the JWT does not decode or lacks either, empty counting as
+    /// absent: such a token is not connected with (R22).
+    ///
+    /// The signature is not verified: this reads what we are about to
+    /// present, it does not trust it. The URL is taken as it is, not trimmed
+    /// or parsed: two SFU addresses are one SFU only as equal strings (R6).
+    pub fn resolve(&self) -> Option<ResolvedConnection> {
+        let payload = self.jwt.expose_secret().split('.').nth(1)?;
+        let payload = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+        let claims: TokenClaims = serde_json::from_slice(&payload).ok()?;
+        let identity = claims.sub.filter(|identity| !identity.is_empty())?;
+        let room = claims.video?.room.filter(|room| !room.is_empty())?;
+        Some(ResolvedConnection {
+            sfu: self.url.clone(),
+            room,
+            identity,
+        })
+    }
 }
 
 /// The authorisation service's answer could not be turned into an [`SfuToken`].
@@ -138,9 +177,122 @@ pub fn parse_sfu_token(status: u16, body: &str) -> Result<SfuToken, TokenService
 
 #[cfg(test)]
 mod tests {
-    use matrix_rtc_core::ExposeSecret;
-
     use super::*;
+
+    /// An unsigned JWT with `claims` as its payload: only the payload is read.
+    fn unsigned_jwt(claims: &serde_json::Value) -> String {
+        format!(
+            "{}.{}.unsigned",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#),
+            URL_SAFE_NO_PAD.encode(claims.to_string()),
+        )
+    }
+
+    fn token(url: &str, claims: serde_json::Value) -> SfuToken {
+        SfuToken {
+            jwt: unsigned_jwt(&claims).into(),
+            url: url.to_owned(),
+        }
+    }
+
+    fn claims(room: &str, identity: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sub": identity,
+            "exp": 1_900_000_000,
+            "video": { "room": room, "roomJoin": true },
+        })
+    }
+
+    /// 067 R2: the room and identity are the token's, the SFU the address it
+    /// is presented to.
+    #[test]
+    fn a_token_names_its_sfu_room_and_identity() {
+        let names = token("wss://sfu.example.org", claims("9fQa", "@a:x.org:DEV"))
+            .resolve()
+            .unwrap();
+        assert_eq!(
+            names,
+            ResolvedConnection {
+                sfu: "wss://sfu.example.org".into(),
+                room: "9fQa".into(),
+                identity: "@a:x.org:DEV".into(),
+            }
+        );
+        // A padded payload is the same payload.
+        let jwt = unsigned_jwt(&claims("9fQa", "@a:x.org:DEV"));
+        let parts: Vec<&str> = jwt.split('.').collect();
+        let padded = SfuToken {
+            jwt: format!("{}.{}==.{}", parts[0], parts[1], parts[2]).into(),
+            url: "wss://sfu.example.org".into(),
+        };
+        assert_eq!(padded.resolve(), Some(names));
+    }
+
+    /// 067 R22: nothing is guessed for a token that cannot be read.
+    #[test]
+    fn a_token_that_cannot_be_read_names_nothing() {
+        let url = "wss://sfu.example.org";
+        let raw = |jwt: String| SfuToken {
+            jwt: jwt.into(),
+            url: url.to_owned(),
+        };
+        assert_eq!(raw("thejwt".into()).resolve(), None, "not a JWT");
+        assert_eq!(raw("a.!!!.c".into()).resolve(), None, "not base64url");
+        assert_eq!(
+            raw(format!("a.{}.c", URL_SAFE_NO_PAD.encode("not json"))).resolve(),
+            None,
+            "not JSON"
+        );
+        for unreadable in [
+            serde_json::json!({ "video": { "room": "r" } }),
+            serde_json::json!({ "sub": "me" }),
+            serde_json::json!({ "sub": "me", "video": { "roomJoin": true } }),
+            serde_json::json!({ "sub": "", "video": { "room": "r" } }),
+            serde_json::json!({ "sub": "me", "video": { "room": "" } }),
+            serde_json::json!({ "sub": 7, "video": { "room": "r" } }),
+        ] {
+            assert_eq!(
+                token(url, unreadable.clone()).resolve(),
+                None,
+                "{unreadable}"
+            );
+        }
+    }
+
+    /// 067 R4, R5, R6: all three parts count, as exact strings.
+    #[test]
+    fn two_tokens_are_one_connection_only_when_all_three_parts_are_equal() {
+        let base = token("wss://sfu.example.org", claims("room", "me")).resolve();
+        assert!(base.is_some());
+        assert_eq!(
+            base,
+            token("wss://sfu.example.org", claims("room", "me")).resolve()
+        );
+        for (what, other) in [
+            (
+                "a trailing slash (R6)",
+                token("wss://sfu.example.org/", claims("room", "me")),
+            ),
+            (
+                "letter case (R6)",
+                token("wss://SFU.example.org", claims("room", "me")),
+            ),
+            (
+                "another SFU (R4)",
+                token("wss://sfu-b.example.org", claims("room", "me")),
+            ),
+            (
+                "another identity (R5)",
+                token("wss://sfu.example.org", claims("room", "you")),
+            ),
+            (
+                "another room",
+                token("wss://sfu.example.org", claims("other", "me")),
+            ),
+        ] {
+            assert_ne!(base, other.resolve(), "{what}");
+        }
+    }
 
     fn sample_token() -> OpenIdToken {
         OpenIdToken {
