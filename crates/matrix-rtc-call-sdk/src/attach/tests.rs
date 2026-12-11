@@ -591,6 +591,7 @@ async fn our_own_focus_drives_the_call_status() {
         .events()
         .send(ConnectionEvent::Closed {
             message: "gone".to_owned(),
+            reason: matrix_rtc_transport::CloseReason::Other,
         })
         .unwrap();
     settle().await;
@@ -644,6 +645,7 @@ async fn a_lost_connection_stops_publishing_and_issues_the_leave_before_ended() 
         .events()
         .send(ConnectionEvent::Closed {
             message: "gone".to_owned(),
+            reason: matrix_rtc_transport::CloseReason::Other,
         })
         .unwrap();
     // Nothing ends before the budget.
@@ -709,6 +711,7 @@ async fn own_sfu_loss_with_fallback_republishes_our_membership_on_the_peer_focus
         .events()
         .send(ConnectionEvent::Closed {
             message: "gone".to_owned(),
+            reason: matrix_rtc_transport::CloseReason::Other,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_secs(9)).await;

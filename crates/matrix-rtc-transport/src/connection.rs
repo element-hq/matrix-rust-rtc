@@ -64,6 +64,18 @@ pub struct ResolvedConnection {
     pub identity: String,
 }
 
+/// Why a connection ended, as the transport states it: never read from the
+/// message text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloseReason {
+    /// Anything a reconnect may cure.
+    #[default]
+    Other,
+    /// The SFU closed it because another connection joined under its
+    /// identity: reconnecting would evict that one in turn (067 R13).
+    DuplicateIdentity,
+}
+
 /// Whether a participant's frames are encrypting and decrypting cleanly.
 ///
 /// Reported per participant rather than per stream: the transport's frame
@@ -251,6 +263,7 @@ pub enum ConnectionEvent {
     /// The connection ended and will not recover.
     Closed {
         message: String,
+        reason: CloseReason,
     },
 }
 
@@ -301,7 +314,11 @@ impl fmt::Debug for ConnectionEvent {
                 .finish(),
             Self::Reconnecting => f.write_str("Reconnecting"),
             Self::Reconnected => f.write_str("Reconnected"),
-            Self::Closed { message } => f.debug_struct("Closed").field("message", message).finish(),
+            Self::Closed { message, reason } => f
+                .debug_struct("Closed")
+                .field("message", message)
+                .field("reason", reason)
+                .finish(),
         }
     }
 }

@@ -27,6 +27,9 @@ use futures_util::StreamExt;
 use livekit::e2ee::EncryptionType;
 use livekit::id::ParticipantIdentity;
 use livekit::options::TrackPublishOptions;
+// The protocol's `DisconnectReason`, which `RoomEvent::Disconnected` carries:
+// not the prelude's participant one of the same name.
+use livekit::DisconnectReason;
 use livekit::prelude::{
     LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, RemoteTrackPublication,
     RoomEvent, RtcAudioSource, TrackDimension, TrackKind, TrackPublication, TrackSource,
@@ -56,7 +59,7 @@ use matrix_rtc_core::{
 };
 use matrix_rtc_transport::livekit::transition::FlowChoice;
 use matrix_rtc_transport::{
-    AudioFrame, ConnectionContext, ConnectionEvent, FrameEncryptionState, I420Buffer,
+    AudioFrame, CloseReason, ConnectionContext, ConnectionEvent, FrameEncryptionState, I420Buffer,
     LocalTrackHandle, MediaStreamKind, MediaTransport, OwnFocusTransport, OwnMemberClaims,
     PublishOptions, QualityLimit, QualityLimitation, ReceiveStats, RemoteTrackHandle,
     ResolvedConstraints, SendLayerStats, SendStats, SpeakingParticipant, StreamDemand,
@@ -379,6 +382,15 @@ impl Connector {
         }
         *self.token.lock().expect("token mutex poisoned") = Some(acquired.clone());
         Ok(acquired)
+    }
+}
+
+/// Why the SFU closed a connection, as far as the pool acts on it: another
+/// connection joining under the same identity is never reconnected (067 R13).
+fn close_reason(reason: DisconnectReason) -> CloseReason {
+    match reason {
+        DisconnectReason::DuplicateIdentity => CloseReason::DuplicateIdentity,
+        _ => CloseReason::Other,
     }
 }
 
@@ -1346,6 +1358,7 @@ async fn translate_room_events(
             }
             RoomEvent::Disconnected { reason } => Some(ConnectionEvent::Closed {
                 message: format!("{reason:?}"),
+                reason: close_reason(reason),
             }),
             RoomEvent::E2eeStateChanged { participant, state } => {
                 // Media that is subscribed but never decodes is invisible
@@ -1730,6 +1743,26 @@ mod tests {
             requested_size(VideoDetail::Quality(QualityLimit::Low), Some((2, 2))),
             Some((1, 1))
         );
+    }
+
+    /// 067 R13: only the SFU saying another connection took the identity is
+    /// told apart; every other close is reconnected as before.
+    #[test]
+    fn only_a_duplicate_identity_close_is_told_apart() {
+        assert_eq!(
+            close_reason(DisconnectReason::DuplicateIdentity),
+            CloseReason::DuplicateIdentity
+        );
+        for reason in [
+            DisconnectReason::UnknownReason,
+            DisconnectReason::ServerShutdown,
+            DisconnectReason::ParticipantRemoved,
+            DisconnectReason::RoomDeleted,
+            DisconnectReason::StateMismatch,
+            DisconnectReason::JoinFailure,
+        ] {
+            assert_eq!(close_reason(reason), CloseReason::Other);
+        }
     }
 
     fn signal_client_error(status: u16) -> crate::Error {

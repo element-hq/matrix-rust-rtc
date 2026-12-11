@@ -3822,6 +3822,7 @@ mod tests {
         connection
             .send(ConnectionEvent::Closed {
                 message: "server shutting down".to_owned(),
+                reason: matrix_rtc_transport::CloseReason::Other,
             })
             .unwrap();
         tokio::time::sleep(Duration::from_secs(59)).await;
@@ -3931,6 +3932,7 @@ mod tests {
             .unwrap()
             .send(ConnectionEvent::Closed {
                 message: "gone".to_owned(),
+                reason: matrix_rtc_transport::CloseReason::Other,
             })
             .unwrap();
 
@@ -5846,6 +5848,7 @@ mod tests {
             fx.state.fail_attempts.store(u32::MAX, Ordering::SeqCst);
             peer.send(ConnectionEvent::Closed {
                 message: "gone".to_owned(),
+                reason: matrix_rtc_transport::CloseReason::Other,
             })
             .unwrap();
             tokio::time::sleep(Duration::from_secs(3_600)).await;

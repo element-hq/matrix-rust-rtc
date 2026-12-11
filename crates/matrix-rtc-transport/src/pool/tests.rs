@@ -14,7 +14,7 @@ use matrix_rtc_core::{EventOrigin, LiveKitTransport, RtcTransport};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::*;
-use crate::{OwnMemberClaims, ResolvedConstraints, StreamDemand};
+use crate::{CloseReason, OwnMemberClaims, ResolvedConstraints, StreamDemand};
 
 const OWN_FOCUS: &str = "https://sfu.example.org";
 const PEER_FOCUS: &str = "https://sfu-b.example.org";
@@ -599,6 +599,7 @@ async fn the_own_focus_is_reconnected_after_the_transport_gives_up() {
         .push_back(Reconnect::Fail);
     own.send(ConnectionEvent::Closed {
         message: "ten attempts spent".into(),
+        reason: CloseReason::Other,
     })
     .unwrap();
     let mut events = fx.drain().await;
@@ -644,6 +645,7 @@ async fn the_own_focus_is_tried_every_ten_seconds_and_at_the_budget_end() {
     let start = tokio::time::Instant::now();
     own.send(ConnectionEvent::Closed {
         message: "gone".into(),
+        reason: CloseReason::Other,
     })
     .unwrap();
     let mut events = Vec::new();
@@ -676,6 +678,7 @@ async fn a_last_attempt_that_never_answers_ends_ten_seconds_later() {
         .extend([Reconnect::Fail; 9].into_iter().chain([Reconnect::Hang]));
     own.send(ConnectionEvent::Closed {
         message: "gone".into(),
+        reason: CloseReason::Other,
     })
     .unwrap();
     let mut lost_at = None;
@@ -708,6 +711,7 @@ async fn a_rejected_token_is_fetched_again_once() {
         .push_back(Reconnect::TokenRejected);
     own.send(ConnectionEvent::Closed {
         message: "gone".into(),
+        reason: CloseReason::Other,
     })
     .unwrap();
     fx.drain().await;
@@ -739,6 +743,7 @@ async fn a_token_rejected_again_after_one_refetch_ends_the_budget_at_once() {
         fx.state.reconnect_outcomes.lock().unwrap().extend(outcomes);
         own.send(ConnectionEvent::Closed {
             message: "gone".into(),
+            reason: CloseReason::Other,
         })
         .unwrap();
         let mut events = fx.drain().await;
@@ -777,6 +782,7 @@ async fn the_reconnect_budget_ends_the_own_focus_after_sixty_seconds() {
     tokio::time::sleep(Duration::from_secs(10)).await;
     own.send(ConnectionEvent::Closed {
         message: "gone".into(),
+        reason: CloseReason::Other,
     })
     .unwrap();
     fx.drain().await;
@@ -1099,6 +1105,7 @@ mod fallback {
             .extend([Reconnect::Fail; 40]);
         own.send(ConnectionEvent::Closed {
             message: "gone".into(),
+            reason: CloseReason::Other,
         })
         .unwrap();
     }
@@ -1255,6 +1262,7 @@ mod fallback {
             .extend([Reconnect::Fail; 4]);
         own.send(ConnectionEvent::Closed {
             message: "gone".into(),
+            reason: CloseReason::Other,
         })
         .unwrap();
         // Attempts at 0, 1, 3, 7 fail; the one at 15 lands.
@@ -1342,6 +1350,7 @@ mod fallback {
                         Step::OwnClosed => {
                             let _ = own.send(ConnectionEvent::Closed {
                                 message: "gone".into(),
+                                reason: CloseReason::Other,
                             });
                             fx.drain().await
                         }

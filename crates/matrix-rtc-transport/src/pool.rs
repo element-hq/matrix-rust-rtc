@@ -1554,7 +1554,7 @@ impl MediaPool {
                 // resumed connection may have lost them.
                 self.reapply_connection_constraints(connection_key);
             }
-            ConnectionEvent::Closed { message } => {
+            ConnectionEvent::Closed { message, .. } => {
                 let generation = self
                     .pool
                     .get(connection_key)

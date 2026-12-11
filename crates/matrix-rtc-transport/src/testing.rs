@@ -26,8 +26,8 @@ use tokio::sync::mpsc;
 
 use crate::livekit::identity_mapper;
 use crate::{
-    ConnectionContext, ConnectionEvent, LocalTrackHandle, MediaStreamKind, MediaTransport,
-    OwnFocusTransport, PublishOptions, TransportConnection, TransportError,
+    CloseReason, ConnectionContext, ConnectionEvent, LocalTrackHandle, MediaStreamKind,
+    MediaTransport, OwnFocusTransport, PublishOptions, TransportConnection, TransportError,
 };
 
 /// One focus as the script sees it.
@@ -138,6 +138,7 @@ impl ScriptedTransport {
             if let Some(events) = focus.events.take() {
                 let _ = events.send(ConnectionEvent::Closed {
                     message: "scripted outage".to_owned(),
+                    reason: CloseReason::Other,
                 });
             }
         });

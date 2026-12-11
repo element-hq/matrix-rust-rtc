@@ -49,9 +49,10 @@ use matrix_rtc_transport::livekit::token::{legacy_token_request, parse_sfu_token
 use matrix_rtc_transport::livekit::transition::FlowChoice;
 use matrix_rtc_transport::livekit::{LiveKitTarget, SfuToken};
 use matrix_rtc_transport::{
-    ConnectionContext, ConnectionEvent, FrameEncryptionState, MediaStreamKind, MediaTransport,
-    OwnFocusTransport, OwnMemberClaims, QualityLimit, RemoteTrackHandle, ResolvedConstraints,
-    SpeakingParticipant, StreamDemand, TransportConnection, TransportError, VideoDetail,
+    CloseReason, ConnectionContext, ConnectionEvent, FrameEncryptionState, MediaStreamKind,
+    MediaTransport, OwnFocusTransport, OwnMemberClaims, QualityLimit, RemoteTrackHandle,
+    ResolvedConstraints, SpeakingParticipant, StreamDemand, TransportConnection, TransportError,
+    VideoDetail,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -286,8 +287,16 @@ impl WasmConnectionEventSink {
     }
 
     /// livekit-js `Disconnected`: the room is gone and will not resume.
-    pub fn closed(&self, message: String) {
-        self.send(ConnectionEvent::Closed { message });
+    /// `reason` is `"duplicate_identity"` when the SFU closed it because
+    /// another connection joined under its identity (livekit-js
+    /// `DisconnectReason.DUPLICATE_IDENTITY`): that one is never reconnected
+    /// (067 R13). Anything else, or nothing, is reconnected as before.
+    pub fn closed(&self, message: String, reason: Option<String>) {
+        let reason = match reason.as_deref() {
+            Some("duplicate_identity") => CloseReason::DuplicateIdentity,
+            _ => CloseReason::Other,
+        };
+        self.send(ConnectionEvent::Closed { message, reason });
     }
 }
 
