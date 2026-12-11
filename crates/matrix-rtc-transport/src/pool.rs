@@ -1430,6 +1430,8 @@ impl MediaPool {
     fn members_on_key(&self, key: &str) -> HashSet<String> {
         self.members_snapshot
             .iter()
+            // Never ourselves, as in `reconcile_pool`.
+            .filter(|member| member.member_id != self.ctx.member.member_id)
             .filter(|member| {
                 select_transport(&self.transports, member)
                     .is_some_and(|(_, member_key)| member_key == key)
