@@ -23,6 +23,7 @@ log only.
 
 ### Fixed
 
+- Two foci whose tokens are for the same SFU room and identity (two JWT services in front of one SFU) are one connection instead of two that evict each other; `MediaTransport::connect` is replaced by `prepare` plus `TransportConnection::resolve`, `ConnectionEvent::Closed` carries a `CloseReason`, and a member on a connection the SFU closed for a duplicate identity reads `Unreachable`.
 - The wasm bindings give an absent value as `null`, as their TypeScript declarations say, rather than leaving the field `undefined`: `hand_raised_position`, `unable_to_decrypt`, `loss_reason` and the rest of the participant roster, status, interruptions and events.
 - A room member publishing a membership under another member's id can no longer get that member's media keys discarded or replaced.
 - The FFI backend no longer writes media keys to the trace log when it sends them.

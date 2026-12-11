@@ -78,10 +78,12 @@ pub fn first_livekit(transports: &[RtcTransport]) -> Option<&LiveKitTransport> {
 /// Where a LiveKit connection goes and how its token is obtained: a
 /// transport's [`LiveKitAuthFlow`], resolved for one publisher.
 ///
-/// Its [`connection_key`](Self::connection_key) groups connections the way
-/// Element Call's `keyFor` does: by the flow and what the flow authenticates
-/// against. Two members reaching one SFU through the same flow share one
-/// connection, so we never connect twice under the same identity.
+/// Its [`connection_key`](Self::connection_key) is one token request: the
+/// flow and what the flow authenticates against. Two members whose transports
+/// make the same request share its token and so its connection. Two requests
+/// can still lead to one SFU room under one identity (two JWT services in
+/// front of one SFU): only their tokens say so, and the pool checks them
+/// before it connects ([`SfuToken::resolve`], spec 067).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "flow", rename_all = "snake_case")]
 pub enum LiveKitTarget {

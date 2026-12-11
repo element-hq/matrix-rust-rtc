@@ -52,9 +52,14 @@ pub enum FfiConnectionState {
     /// starting, so not an interruption.
     Connecting,
     /// Being re-established after a loss, for as long as that takes; never
-    /// given up while a member publishes there.
+    /// given up while a member publishes there, unless the SFU closed it
+    /// because another connection joined under its identity (see
+    /// `Unreachable`).
     Reconnecting,
-    /// No transport can serve what the member advertises.
+    /// No transport can serve what the member advertises, or the SFU closed
+    /// the connection carrying them because another one joined under its
+    /// identity, which is not reconnected for the rest of the call (067
+    /// R19). The second case can follow `Connected`.
     Unreachable,
 }
 

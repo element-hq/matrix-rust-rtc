@@ -488,3 +488,24 @@ fn local_state_dto_carries_the_share_flag() {
     assert_eq!(dto.tile.member_id, "me");
     assert!(dto.is_screen_sharing);
 }
+
+/// 067 R19: a member on a connection the SFU closed for a duplicate identity
+/// is unreachable, and the tile says so over the FFI with the state it
+/// already had.
+#[test]
+fn an_unreachable_member_s_tile_says_so_over_the_ffi() {
+    let mut bob = participant("bob");
+    bob.connection = matrix_rtc_call_sdk::ConnectionState::Unreachable;
+    let ranked =
+        matrix_rtc_call_sdk::derive_tiles(&[bob], &Default::default(), &Default::default(), 0)
+            .remote;
+    let w = matrix_rtc_call_sdk::DetailWindow {
+        offset: 0,
+        len: 1,
+        also: Default::default(),
+    };
+    let dto: FfiTileRoster = matrix_rtc_call_sdk::window(&ranked, &w).into();
+    assert_eq!(dto.detail.len(), 1);
+    assert_eq!(dto.detail[0].member_id, "bob");
+    assert_eq!(dto.detail[0].connection, FfiConnectionState::Unreachable);
+}
