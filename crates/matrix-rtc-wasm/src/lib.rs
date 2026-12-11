@@ -28,7 +28,9 @@
 
 use std::sync::Arc;
 
-use matrix_rtc_call::{CallJoinOptions, CallKind, GroupNotify, JoinTransport, Mentions};
+use matrix_rtc_call::{
+    CallJoinOptions, CallKind, GroupNotify, JoinTransport, Mentions, RingConfig,
+};
 use matrix_rtc_core::RoomOptions;
 use matrix_rtc_core::compat::{DialectBackend, MembershipFormat};
 use matrix_rtc_core::{EncryptionConfig, LeaveSessionParams, MatrixBackend, SlotEncryption};
@@ -257,7 +259,10 @@ impl WasmRtcRoom {
     ///     "receive_only" }` publishes nothing
     ///   - `keep_alive_timeout_ms` (default 30000), `sticky_duration_ms`
     ///     (default 3600000), `degraded_lifetime_ms` (default 300000; not below)
-    ///   - `encryption_config`, `notify`, `reactions`
+    ///   - `kind`: `{ type: "group", notify? }` (the default when omitted, a
+    ///     quiet group join) or `{ type: "direct", ring? }`, a DM call, which
+    ///     rings with `ring` and reports its ringing and pickup in `status`
+    ///   - `encryption_config`, `reactions`
     ///   - `intent`: `"audio"` or `"video"`, the user's explicit choice, which
     ///     wins over a call in progress; omitted follows the call
     ///
@@ -591,13 +596,10 @@ pub struct WasmJoinSessionParams {
     pub degraded_lifetime_ms: Option<u64>,
     #[serde(default)]
     pub encryption_config: Option<WasmEncryptionConfig>,
-    /// Ask for an MSC4075 notification to be sent with this join, so other
-    /// devices in the room show an incoming call. Omit — the default — to join
-    /// quietly; pass it only when the user is *starting* the call. A group
-    /// call's notification only: ringing belongs to a DM call, which this
-    /// binding does not offer yet.
+    /// A group call or a DM call, as the FFI's `FfiCallKind`. Omitted is a
+    /// group call that notifies nobody.
     #[serde(default)]
-    pub notify: Option<WasmNotifyConfig>,
+    pub kind: Option<WasmCallKind>,
     /// How this session handles Element Call reactions and the raised hand.
     /// Omitted is enabled with Element Call's three-second window.
     #[serde(default)]
@@ -652,11 +654,46 @@ impl From<WasmReactionsConfig> for matrix_rtc_call::ReactionsConfig {
     }
 }
 
-/// WASM-friendly MSC4075 notification request, for a group call.
+/// What kind of call a join is, tagged by `type`; mirrors the FFI's
+/// `FfiCallKind`. Only a DM call can ring, so a group call cannot express a
+/// ring and a DM call cannot take a group's notification.
 #[derive(Debug, Deserialize)]
-pub struct WasmNotifyConfig {
-    /// `"notification"`. `"ring"` is refused: only a DM call rings.
-    pub notification_type: String,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WasmCallKind {
+    /// Not a DM. Never rings; `notify` tells the room with a plain
+    /// notification, for a join that starts the call.
+    Group {
+        #[serde(default)]
+        notify: Option<WasmGroupNotify>,
+    },
+    /// A DM call: the library rings, follows the call and ends it (`status`).
+    /// With `ring`, the user chose to call; without it, they are answering a
+    /// ring or joining a call in progress.
+    Direct {
+        #[serde(default)]
+        ring: Option<WasmRingConfig>,
+    },
+}
+
+impl From<WasmCallKind> for CallKind {
+    fn from(value: WasmCallKind) -> Self {
+        match value {
+            WasmCallKind::Group { notify } => CallKind::Group {
+                notify: notify.map(Into::into),
+            },
+            WasmCallKind::Direct { ring } => CallKind::Direct {
+                ring: ring.map(|ring| RingConfig {
+                    lifetime_ms: ring.lifetime_ms,
+                    intent: ring.intent,
+                }),
+            },
+        }
+    }
+}
+
+/// A group call's MSC4075 notification: a visual indication, never a ring.
+#[derive(Debug, Deserialize)]
+pub struct WasmGroupNotify {
     /// MSC4196 `m.call.intent`, e.g. `"audio"` or `"video"`.
     #[serde(default)]
     pub intent: Option<String>,
@@ -673,31 +710,30 @@ pub struct WasmNotifyConfig {
     pub mention_room: bool,
 }
 
-impl WasmNotifyConfig {
-    fn into_core(self) -> Result<GroupNotify, JsError> {
-        match self.notification_type.as_str() {
-            "notification" => {}
-            "ring" => {
-                return Err(JsError::new(
-                    "notification_type \"ring\": only a DM call rings, and this binding \
-                     joins group calls only; use \"notification\"",
-                ));
-            }
-            other => {
-                return Err(JsError::new(&format!(
-                    "unknown notification_type {other:?}: expected notification"
-                )));
-            }
-        }
-        Ok(GroupNotify {
-            intent: self.intent,
-            lifetime_ms: self.lifetime_ms,
+impl From<WasmGroupNotify> for GroupNotify {
+    fn from(value: WasmGroupNotify) -> Self {
+        GroupNotify {
+            intent: value.intent,
+            lifetime_ms: value.lifetime_ms,
             mentions: Mentions {
-                user_ids: self.mention_user_ids.unwrap_or_default(),
-                room: self.mention_room,
+                user_ids: value.mention_user_ids.unwrap_or_default(),
+                room: value.mention_room,
             },
-        })
+        }
     }
+}
+
+/// The ring a DM call sends when the user chose to call. It always addresses
+/// the whole room.
+#[derive(Debug, Deserialize)]
+pub struct WasmRingConfig {
+    /// How long the callee's phone rings, and how long the call waits for an
+    /// answer, in milliseconds (default: 90000, capped at 120000).
+    #[serde(default)]
+    pub lifetime_ms: Option<u64>,
+    /// MSC4196 `m.call.intent`, e.g. `"audio"` or `"video"`.
+    #[serde(default)]
+    pub intent: Option<String>,
 }
 
 /// WASM-friendly encryption configuration.
@@ -746,9 +782,7 @@ impl WasmJoinSessionParams {
         join.keep_alive_timeout_ms = self.keep_alive_timeout_ms;
         join.sticky_duration_ms = self.sticky_duration_ms;
         join.degraded_lifetime_ms = self.degraded_lifetime_ms;
-        options.kind = CallKind::Group {
-            notify: self.notify.map(WasmNotifyConfig::into_core).transpose()?,
-        };
+        options.kind = self.kind.map(Into::into).unwrap_or_default();
         options.reactions = self.reactions.map(Into::into);
         options.intent = self.intent.as_deref().map(parse_intent).transpose()?;
         Ok(options)

@@ -12,6 +12,7 @@ log only.
 
 - `EncryptionManager::get_inbound_keys` and `OutdatedKeyFilter` take a `MemberRef` (sender and member id) instead of a member id.
 - Media keys, the OpenID access token and the SFU JWT are `secrecy` types (`SecretSlice<u8>`, `SecretString`) that print redacted: read them with `expose_secret()`.
+- The wasm bindings' `joinCall` takes the call's `kind`, as the FFI does, in place of `notify`: `{ type: "group", notify? }` (the default) or `{ type: "direct", ring? }`, so a web page can ring a DM and follow it through `status` (spec 030).
 
 ### Added
 

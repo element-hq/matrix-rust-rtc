@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 Please see LICENSE in the repository root for full details.
 */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { existsSync } from 'node:fs';
 import { mockBackendHost, openSlotEvent } from './mock-backend-host.mjs';
 
@@ -16,6 +16,7 @@ const APPLICATION_SLOT_ID = 'test';
 const SLOT_ID = `m.call#${APPLICATION_SLOT_ID}`;
 const USER_ID = '@alice:example.org';
 const DEVICE_ID = 'device123';
+const CALLEE_ID = '@bob:example.org';
 const SFU = 'wss://sfu.example.com';
 
 // Helper function to get values from wasm-bindgen serialized content (Map, string, or object)
@@ -201,6 +202,72 @@ describe('WASM bindings with a mock backend host', () => {
       expect(closed._getStickyEvents().length).toBe(0);
     });
 
+  });
+
+  describe('The kind of call a join is', () => {
+    /** A DM: we and the callee are its joined members, and nobody is in the call yet. */
+    const dmHost = () =>
+      mockBackendHost({
+        userId: USER_ID,
+        deviceId: DEVICE_ID,
+        members: [USER_ID, CALLEE_ID],
+        slots: [openSlotEvent(SLOT_ID)],
+        transports: [{ type: 'm.livekit', url: SFU }],
+      });
+    // The MSC format's invite and the room-state format's notification share this wire type.
+    const notifications = (backend) =>
+      backend._getStickyEvents().filter((event) => event.eventType === 'org.matrix.msc4075.rtc.notification');
+
+    it('a DM call with a ring rings the room and is calling the callee', async () => {
+      const backend = dmHost();
+      const room = await new bindings.WasmRtcClient(backend).room(ROOM_ID, undefined);
+      const call = await room.joinCall({
+        ...joinParams,
+        kind: { type: 'direct', ring: { lifetime_ms: 30000, intent: 'audio' } },
+      });
+
+      await vi.waitFor(() => expect(notifications(backend)).toHaveLength(1));
+      const content = notifications(backend)[0].content;
+      // An MSC invite: the ring's lifetime, to the whole room (030 R5, R6).
+      expect(getContentValue(content, 'lifetime')).toBe(30000);
+      expect(getContentValue(getContentValue(content, 'm.mentions'), 'room')).toBe(true);
+      await vi.waitFor(() => expect(call.status).toMatchObject({ type: 'calling', callee: CALLEE_ID }));
+      await call.leave({});
+    });
+
+    it('a DM call without a ring finds nobody and ends at once, ringing nobody (030 R33)', async () => {
+      const backend = dmHost();
+      const room = await new bindings.WasmRtcClient(backend).room(ROOM_ID, undefined);
+      const call = await room.joinCall({ ...joinParams, kind: { type: 'direct' } });
+
+      await vi.waitFor(() => expect(call.status).toMatchObject({ type: 'ended', reason: 'empty' }));
+      expect(notifications(backend)).toHaveLength(0);
+    });
+
+    it('a group call that starts notifies the room, and is never calling', async () => {
+      const backend = dmHost();
+      const room = await new bindings.WasmRtcClient(backend).room(ROOM_ID, undefined);
+      const call = await room.joinCall({ ...joinParams, kind: { type: 'group', notify: { intent: 'video' } } });
+
+      await vi.waitFor(() => expect(notifications(backend)).toHaveLength(1));
+      expect(call.status.type).not.toBe('calling');
+      await call.leave({});
+    });
+
+    it('without a kind, a quiet group call', async () => {
+      const backend = dmHost();
+      const room = await new bindings.WasmRtcClient(backend).room(ROOM_ID, undefined);
+      const call = await room.joinCall(joinParams);
+
+      expect(call.status.type).not.toBe('calling');
+      expect(notifications(backend)).toHaveLength(0);
+      await call.leave({});
+    });
+
+    it('an unknown kind is refused', async () => {
+      const room = await new bindings.WasmRtcClient(dmHost()).room(ROOM_ID, undefined);
+      await expect(room.joinCall({ ...joinParams, kind: { type: 'ring' } })).rejects.toThrow(/invalid join params/);
+    });
   });
 
   describe('Error handling', () => {

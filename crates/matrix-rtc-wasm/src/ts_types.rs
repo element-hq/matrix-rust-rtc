@@ -394,14 +394,18 @@ export interface JoinParamsIn {
         manage_media_keys?: boolean;
         require_confirmed_sender?: boolean;
     };
-    /** A group call's notification, sent by the member who starts the call; one targeting nobody is refused. */
-    notify?: {
-        notification_type: "notification";
-        intent?: string;
-        lifetime_ms?: number;
-        mention_user_ids?: string[];
-        mention_room?: boolean;
-    };
+    /**
+     * A group call, the default, or a DM call. A group call's `notify` is a plain notification, sent by the member who
+     * starts the call; one targeting nobody is refused. A DM call rings with `ring` (the user chose to call; lifetime
+     * 90 s by default, at most 120 s) and reports the ringing and the pickup in `status`; without `ring` it answers a
+     * ring or joins a call in progress, and ends at once if nobody else is in it.
+     */
+    kind?:
+        | {
+              type: "group";
+              notify?: { intent?: string; lifetime_ms?: number; mention_user_ids?: string[]; mention_room?: boolean };
+          }
+        | { type: "direct"; ring?: { lifetime_ms?: number; intent?: string } };
     /** Element Call reactions and raised hand; omitted is enabled with the 3 s window. */
     reactions?: {
         enabled?: boolean;
