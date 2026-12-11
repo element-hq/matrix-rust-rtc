@@ -11,11 +11,12 @@
 //! field of their `m.rtc.member` event, and how to map between MatrixRTC
 //! memberships and its own participant identities.
 //!
-//! Members whose [`MediaTransport::connection_key`] is equal share one
-//! [`TransportConnection`] — for LiveKit that key is the
-//! `livekit_service_url`, matching MSC4195's rule that members on the same
-//! focus share a room while every other focus needs its own subscribe-side
-//! connection.
+//! Members whose [`MediaTransport::connection_key`] is equal share one token
+//! request, and so one [`TransportConnection`]. Different keys can still lead
+//! to one connection: only the token says which SFU room and identity it is
+//! for ([`ResolvedConnection`], spec 067). So a connection is made in two
+//! steps the pool looks between, [`TransportConnection::resolve`] and then
+//! [`TransportConnection::reconnect`], and nothing does both.
 //!
 //! Everything here is `Send + Sync` off `wasm32`, where transports must never
 //! require the engine's tasks to be pinned to a `LocalSet`. On `wasm32` the
@@ -49,7 +50,10 @@ pub enum ConnectionState {
     /// Being re-established after a loss, for as long as that takes: a
     /// connection is never given up while a member is on it.
     Reconnecting,
-    /// No transport can serve what the member advertises.
+    /// No transport can serve what the member advertises, or the SFU closed
+    /// the connection carrying them because another one joined under its
+    /// identity, which is not retried (067 R19): so this can follow
+    /// `Connected` for a member whose transport did not change.
     Unreachable,
 }
 
@@ -151,7 +155,7 @@ pub struct OwnMemberClaims {
     pub device_id: String,
 }
 
-/// Call-scoped context handed to [`MediaTransport::connect`].
+/// Call-scoped context handed to [`MediaTransport::prepare`].
 #[derive(Clone, Debug)]
 pub struct ConnectionContext {
     pub room_id: String,
@@ -359,21 +363,16 @@ pub trait MediaTransport: MaybeSend {
         false
     }
 
-    /// Open the connection for `connection_key` and start translating its
-    /// state into [`ConnectionEvent`]s. The returned receiver ends (after a
-    /// final [`ConnectionEvent::Closed`], when the transport can tell) when
-    /// the connection is gone.
-    async fn connect(
+    /// A handle for `connection_key`, not connected: its owner
+    /// [resolves](TransportConnection::resolve) it, checks which connection
+    /// the token is for, and only then
+    /// [connects](TransportConnection::reconnect) it (067 R3). No call does
+    /// both, so no connect can skip the check (R12).
+    fn prepare(
         &self,
         connection_key: &str,
         ctx: &ConnectionContext,
-    ) -> Result<
-        (
-            Box<dyn TransportConnection>,
-            mpsc::UnboundedReceiver<ConnectionEvent>,
-        ),
-        TransportError,
-    >;
+    ) -> Box<dyn TransportConnection>;
 }
 
 /// A live connection to one focus.
@@ -431,18 +430,29 @@ pub trait TransportConnection: MaybeSend {
     /// and held across reconnects. The default ignores it.
     fn set_receive_video(&self, _receive: bool) {}
 
-    /// Establish this connection again behind the same handle, after a loss
-    /// or for a first connect (034 R24): the handle, and every local
-    /// publication made through it, stays valid and is carried onto the new
-    /// connection. `fresh_token` asks for a new token instead of the one the
-    /// last connect used. Resolves with the new connection's events.
+    /// Obtain the token the next [`reconnect`](Self::reconnect) presents (the
+    /// one the last connect used or, with `fresh_token`, a new one) and say
+    /// which connection it is for. Connects nothing (067 R3, R12).
     ///
-    /// Only the own focus is reconnected this way; the default refuses, for
-    /// transports whose connections cannot be.
-    async fn reconnect(
-        &self,
-        _fresh_token: bool,
-    ) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
+    /// A token whose room or identity cannot be read is an error, like one
+    /// that could not be obtained, and is not kept (067 R22). The default
+    /// refuses, for connections that cannot be re-established.
+    async fn resolve(&self, _fresh_token: bool) -> Result<ResolvedConnection, TransportError> {
+        Err(TransportError::Unsupported(
+            "this connection cannot be re-established".into(),
+        ))
+    }
+
+    /// Establish this connection behind the same handle, for a first connect
+    /// or after a loss (034 R24), with the token [`resolve`](Self::resolve)
+    /// last obtained; it never fetches one. The handle, and every local
+    /// publication made through it, stays valid and is carried onto the new
+    /// connection. Resolves with the new connection's events, which end
+    /// (after a final [`ConnectionEvent::Closed`], when the transport can
+    /// tell) when the connection is gone.
+    ///
+    /// The default refuses, for connections that cannot be re-established.
+    async fn reconnect(&self) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
         Err(TransportError::Unsupported(
             "this connection cannot be re-established".into(),
         ))
@@ -495,15 +505,10 @@ pub trait OwnFocusTransport: MediaTransport {
         None
     }
 
-    /// [`MediaTransport::connect`], returning the concrete connection.
-    async fn connect_own(
-        &self,
-        connection_key: &str,
-        ctx: &ConnectionContext,
-    ) -> Result<(Self::Connection, mpsc::UnboundedReceiver<ConnectionEvent>), TransportError>;
-
-    /// The own-focus handle, not connected yet: the pool establishes it
-    /// through [`TransportConnection::reconnect`], so a join does not wait
+    /// The own-focus handle, not connected yet: [`MediaTransport::prepare`]
+    /// with the concrete type. The pool establishes it through
+    /// [`TransportConnection::resolve`] and
+    /// [`TransportConnection::reconnect`], so a join does not wait
     /// for the SFU (034 R24, contract C10). Publications made through it
     /// before then go out once it connects.
     fn prepare_own(&self, connection_key: &str, ctx: &ConnectionContext) -> Self::Connection;

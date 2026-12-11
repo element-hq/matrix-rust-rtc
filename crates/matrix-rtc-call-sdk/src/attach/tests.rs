@@ -96,10 +96,25 @@ impl TransportConnection for FakeConnection {
         self.local_key_indexes.lock().unwrap().push(key_index);
     }
 
-    async fn reconnect(
+    /// Each focus's token is for a connection of its own.
+    async fn resolve(
         &self,
         _fresh_token: bool,
-    ) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
+    ) -> Result<matrix_rtc_transport::ResolvedConnection, TransportError> {
+        // Our own handle is on the focus it last took over (034 R25); a
+        // peer's handle never takes one over.
+        let on = match self.own.takeovers.lock().unwrap().last() {
+            Some(taken) if self.key == FOCUS => taken.clone(),
+            _ => self.key.clone(),
+        };
+        Ok(matrix_rtc_transport::ResolvedConnection {
+            sfu: on,
+            room: "room".to_owned(),
+            identity: "me".to_owned(),
+        })
+    }
+
+    async fn reconnect(&self) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
         self.own.connects.lock().unwrap().push(self.key.clone());
         let answer = if self.key == FOCUS {
             self.own.answers.lock().unwrap().pop_front()
@@ -180,19 +195,12 @@ impl MediaTransport for FakeTransport {
         Some(identity(&member.sender, device, &member.member_id).into())
     }
 
-    async fn connect(
+    fn prepare(
         &self,
         connection_key: &str,
         ctx: &ConnectionContext,
-    ) -> Result<
-        (
-            Box<dyn TransportConnection>,
-            mpsc::UnboundedReceiver<ConnectionEvent>,
-        ),
-        TransportError,
-    > {
-        let (connection, events) = self.connect_own(connection_key, ctx).await?;
-        Ok((Box::new(connection), events))
+    ) -> Box<dyn TransportConnection> {
+        Box::new(self.prepare_own(connection_key, ctx))
     }
 }
 
@@ -202,16 +210,6 @@ impl OwnFocusTransport for FakeTransport {
 
     fn own_identity(&self, _connection_key: &str, _member: &OwnMemberClaims) -> Option<String> {
         self.flow_identity.clone()
-    }
-
-    async fn connect_own(
-        &self,
-        connection_key: &str,
-        ctx: &ConnectionContext,
-    ) -> Result<(FakeConnection, mpsc::UnboundedReceiver<ConnectionEvent>), TransportError> {
-        let connection = self.prepare_own(connection_key, ctx);
-        let events = connection.reconnect(false).await?;
-        Ok((connection, events))
     }
 
     fn prepare_own(&self, connection_key: &str, _ctx: &ConnectionContext) -> FakeConnection {

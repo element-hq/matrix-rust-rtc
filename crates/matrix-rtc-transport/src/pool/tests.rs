@@ -14,7 +14,7 @@ use matrix_rtc_core::{EventOrigin, LiveKitTransport, RtcTransport};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::*;
-use crate::{CloseReason, OwnMemberClaims, ResolvedConstraints, StreamDemand};
+use crate::{OwnMemberClaims, ResolvedConstraints, StreamDemand};
 
 const OWN_FOCUS: &str = "https://sfu.example.org";
 const PEER_FOCUS: &str = "https://sfu-b.example.org";
@@ -43,6 +43,39 @@ struct TransportState {
     /// failed, as the LiveKit transport falls back to `/sfu/get` (spec 049).
     fallbacks: StdMutex<HashMap<String, String>>,
     failed_over: StdMutex<HashSet<String>>,
+    /// The key of every token request, a peer handle's or our own's (067).
+    resolves: StdMutex<Vec<String>>,
+    /// What a key's token is for, where it is not a connection of its own.
+    resolved: StdMutex<HashMap<String, ResolvedConnection>>,
+    /// Keys whose token cannot be obtained.
+    no_token: StdMutex<HashSet<String>>,
+    /// Steps that wait for the test before they complete, by
+    /// `"resolve <key>"`, `"connect <key>"` or `"close <key>"`.
+    gates: StdMutex<HashMap<String, tokio::sync::oneshot::Receiver<()>>>,
+    /// Every completed resolve, connect and close, in order, named as the
+    /// gates are.
+    order: StdMutex<Vec<String>>,
+}
+
+impl TransportState {
+    /// Waits for the test where it gated `step`, then records the step.
+    async fn step(&self, step: String) {
+        let gate = self.gates.lock().unwrap().remove(&step);
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
+        self.order.lock().unwrap().push(step);
+    }
+}
+
+/// What a key's token is for unless a test says otherwise: a connection no
+/// other key leads to.
+fn own_resolved(key: &str) -> ResolvedConnection {
+    ResolvedConnection {
+        sfu: key.to_owned(),
+        room: "room".to_owned(),
+        identity: "me".to_owned(),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,23 +135,27 @@ impl MediaTransport for FakeTransport {
         Some(format!("id-{}", member.member_id).into())
     }
 
-    async fn connect(&self, connection_key: &str, _ctx: &ConnectionContext) -> ConnectOutcome {
-        self.0
-            .connects
-            .lock()
-            .unwrap()
-            .push(connection_key.to_owned());
-        if self.0.fail_attempts.load(Ordering::SeqCst) > 0 {
-            self.0.fail_attempts.fetch_sub(1, Ordering::SeqCst);
-            return Err(TransportError::Connect("fake failure".into()));
-        }
-        Ok(fake_connection(&self.0, connection_key))
+    fn prepare(
+        &self,
+        connection_key: &str,
+        _ctx: &ConnectionContext,
+    ) -> Box<dyn TransportConnection> {
+        Box::new(FakeConnection {
+            key: connection_key.to_owned(),
+            state: self.0.clone(),
+            peer: true,
+            fresh_token: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 }
 
 struct FakeConnection {
     key: String,
     state: Arc<TransportState>,
+    /// A handle the pool prepared for a peer's focus, not our own.
+    peer: bool,
+    /// Whether the token last resolved was asked for afresh.
+    fresh_token: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -168,15 +205,43 @@ impl TransportConnection for FakeConnection {
         Ok(())
     }
 
-    async fn reconnect(
-        &self,
-        fresh_token: bool,
-    ) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
-        self.state
-            .reconnects
-            .lock()
-            .unwrap()
-            .push((tokio::time::Instant::now(), fresh_token));
+    async fn resolve(&self, fresh_token: bool) -> Result<ResolvedConnection, TransportError> {
+        self.state.resolves.lock().unwrap().push(self.key.clone());
+        self.fresh_token.store(fresh_token, Ordering::SeqCst);
+        self.state.step(format!("resolve {}", self.key)).await;
+        if self.state.no_token.lock().unwrap().contains(&self.key) {
+            return Err(TransportError::Connect("no token".into()));
+        }
+        // Our own handle is on the focus it last took over (034 R25).
+        let on = match self.state.takeovers.lock().unwrap().last() {
+            Some(taken) if !self.peer => taken.clone(),
+            _ => self.key.clone(),
+        };
+        let resolved = self.state.resolved.lock().unwrap().get(&on).cloned();
+        Ok(resolved.unwrap_or_else(|| own_resolved(&on)))
+    }
+
+    async fn reconnect(&self) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
+        if self.peer {
+            self.state.connects.lock().unwrap().push(self.key.clone());
+            self.state.step(format!("connect {}", self.key)).await;
+            if self.state.fail_attempts.load(Ordering::SeqCst) > 0 {
+                self.state.fail_attempts.fetch_sub(1, Ordering::SeqCst);
+                return Err(TransportError::Connect("fake failure".into()));
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            self.state
+                .senders
+                .lock()
+                .unwrap()
+                .insert(self.key.clone(), tx);
+            return Ok(rx);
+        }
+        self.state.reconnects.lock().unwrap().push((
+            tokio::time::Instant::now(),
+            self.fresh_token.load(Ordering::SeqCst),
+        ));
+        self.state.step(format!("connect {}", self.key)).await;
         let outcome = self
             .state
             .reconnect_outcomes
@@ -212,6 +277,7 @@ impl TransportConnection for FakeConnection {
     }
 
     async fn close(&self) -> Result<(), TransportError> {
+        self.state.step(format!("close {}", self.key)).await;
         self.state.closes.lock().unwrap().push(self.key.clone());
         Ok(())
     }
@@ -230,6 +296,8 @@ fn fake_connection(
         Box::new(FakeConnection {
             key: key.to_owned(),
             state: state.clone(),
+            peer: false,
+            fresh_token: std::sync::atomic::AtomicBool::new(false),
         }),
         rx,
     )
@@ -298,7 +366,12 @@ impl Fixture {
     /// Adopt an own-focus connection; returns its event sender.
     fn adopt(&mut self) -> UnboundedSender<ConnectionEvent> {
         let (connection, events) = fake_connection(&self.state, OWN_FOCUS);
-        self.pool.adopt_own_connection(connection, events);
+        let resolved = self.state.resolved.lock().unwrap().get(OWN_FOCUS).cloned();
+        self.pool.adopt_own_connection(
+            connection,
+            events,
+            resolved.unwrap_or_else(|| own_resolved(OWN_FOCUS)),
+        );
         self.sender(OWN_FOCUS)
     }
 
@@ -332,6 +405,53 @@ impl Fixture {
     fn connects(&self, key: &str) -> usize {
         let connects = self.state.connects.lock().unwrap();
         connects.iter().filter(|k| *k == key).count()
+    }
+
+    /// How many tokens were asked for `key`.
+    fn resolves(&self, key: &str) -> usize {
+        let resolves = self.state.resolves.lock().unwrap();
+        resolves.iter().filter(|k| *k == key).count()
+    }
+
+    /// From now on `key`'s token is for the same SFU room and identity as
+    /// `other`'s: two token services in front of one SFU.
+    fn same_connection(&self, key: &str, other: &str) {
+        let mut resolved = self.state.resolved.lock().unwrap();
+        let shared = resolved
+            .get(other)
+            .cloned()
+            .unwrap_or_else(|| own_resolved(other));
+        resolved.insert(key.to_owned(), shared);
+    }
+
+    fn set_token_available(&self, key: &str, available: bool) {
+        let mut no_token = self.state.no_token.lock().unwrap();
+        if available {
+            no_token.remove(key);
+        } else {
+            no_token.insert(key.to_owned());
+        }
+    }
+
+    /// Makes `step` (`"resolve <key>"`, `"connect <key>"`, `"close <key>"`)
+    /// wait until the returned sender is used or dropped.
+    fn gate(&self, step: &str) -> tokio::sync::oneshot::Sender<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.state.gates.lock().unwrap().insert(step.to_owned(), rx);
+        tx
+    }
+
+    /// The completed resolves, connects and closes so far, in order.
+    fn order(&self) -> Vec<String> {
+        self.state.order.lock().unwrap().clone()
+    }
+
+    /// Our own focus through the checked path: prepared, then connected by
+    /// the pool.
+    fn connect_own(&mut self) -> Vec<PoolEvent> {
+        let (connection, _) = fake_connection(&self.state, OWN_FOCUS);
+        self.state.senders.lock().unwrap().remove(OWN_FOCUS);
+        self.pool.connect_own(connection)
     }
 }
 
@@ -1315,88 +1435,88 @@ mod fallback {
     }
 
     proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
 
-        /// Whatever the order of losses, reconnect outcomes, peer outages and
-        /// signalling: our media moves only with the host flag, only while
-        /// signalling is reachable, first to the busiest focus, never back to
-        /// our own, and again (or given up) only once the focus it moved to
-        /// was lost in turn.
-        #[test]
-        fn a_fallback_is_taken_only_on_its_terms(
-            sfu_fallback: bool,
-            fails in proptest::collection::vec(proptest::bool::ANY, 0..40),
-            steps in proptest::collection::vec(step(), 1..30),
-        ) {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .start_paused(true)
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                let (mut fx, own) = call(sfu_fallback).await;
-                fx.state.reconnect_outcomes.lock().unwrap().extend(
-                    fails
-                        .iter()
-                        .map(|fail| if *fail { Reconnect::Fail } else { Reconnect::Ok }),
-                );
-                let peer = fx.sender(PEER_FOCUS);
-                let mut reachable = true;
-                let mut moves = 0;
-                let mut new_focus_lost = false;
-                for step in steps {
-                    new_focus_lost |= moves > 0 && matches!(step, Step::PeerReconnecting);
-                    let events = match step {
-                        Step::OwnClosed => {
-                            let _ = own.send(ConnectionEvent::Closed {
-                                message: "gone".into(),
-                                reason: CloseReason::Other,
-                            });
-                            fx.drain().await
-                        }
-                        Step::PeerReconnecting => {
-                            let _ = peer.send(ConnectionEvent::Reconnecting);
-                            fx.drain().await
-                        }
-                        Step::PeerReconnected => {
-                            let _ = peer.send(ConnectionEvent::Reconnected);
-                            fx.drain().await
-                        }
-                        Step::Signalling(now) => {
-                            reachable = now;
-                            let mut events = fx.pool.set_signalling_reachable(now);
-                            events.extend(fx.drain().await);
-                            events
-                        }
-                        Step::Wait(secs) => {
-                            let mut events = Vec::new();
-                            for _ in 0..secs {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
+            /// Whatever the order of losses, reconnect outcomes, peer outages and
+            /// signalling: our media moves only with the host flag, only while
+            /// signalling is reachable, first to the busiest focus, never back to
+            /// our own, and again (or given up) only once the focus it moved to
+            /// was lost in turn.
+            #[test]
+            fn a_fallback_is_taken_only_on_its_terms(
+                sfu_fallback: bool,
+                fails in proptest::collection::vec(proptest::bool::ANY, 0..40),
+                steps in proptest::collection::vec(step(), 1..30),
+            ) {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let (mut fx, own) = call(sfu_fallback).await;
+                    fx.state.reconnect_outcomes.lock().unwrap().extend(
+                        fails
+                            .iter()
+                            .map(|fail| if *fail { Reconnect::Fail } else { Reconnect::Ok }),
+                    );
+                    let peer = fx.sender(PEER_FOCUS);
+                    let mut reachable = true;
+                    let mut moves = 0;
+                    let mut new_focus_lost = false;
+                    for step in steps {
+                        new_focus_lost |= moves > 0 && matches!(step, Step::PeerReconnecting);
+                        let events = match step {
+                            Step::OwnClosed => {
+                                let _ = own.send(ConnectionEvent::Closed {
+                                    message: "gone".into(),
+    reason: CloseReason::Other,
+                                });
+                                fx.drain().await
+                            }
+                            Step::PeerReconnecting => {
+                                let _ = peer.send(ConnectionEvent::Reconnecting);
+                                fx.drain().await
+                            }
+                            Step::PeerReconnected => {
+                                let _ = peer.send(ConnectionEvent::Reconnected);
+                                fx.drain().await
+                            }
+                            Step::Signalling(now) => {
+                                reachable = now;
+                                let mut events = fx.pool.set_signalling_reachable(now);
                                 events.extend(fx.drain().await);
+                                events
                             }
-                            events
-                        }
-                    };
-                    for event in &events {
-                        if let PoolEvent::OwnFocusMoved { connection_key, .. } = event {
-                            assert!(sfu_fallback, "moved without the host flag");
-                            assert!(reachable, "moved while signalling was down");
-                            assert_ne!(connection_key, OWN_FOCUS, "never back");
-                            if moves == 0 {
-                                assert_eq!(connection_key, PEER_FOCUS, "the busiest focus");
-                            } else {
-                                assert!(new_focus_lost, "moved again with no new loss");
+                            Step::Wait(secs) => {
+                                let mut events = Vec::new();
+                                for _ in 0..secs {
+                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                    events.extend(fx.drain().await);
+                                }
+                                events
                             }
-                            moves += 1;
-                        }
-                        if matches!(event, PoolEvent::OwnConnectionLost { .. }) {
-                            assert!(moves == 0 || new_focus_lost, "given up after moving away");
+                        };
+                        for event in &events {
+                            if let PoolEvent::OwnFocusMoved { connection_key, .. } = event {
+                                assert!(sfu_fallback, "moved without the host flag");
+                                assert!(reachable, "moved while signalling was down");
+                                assert_ne!(connection_key, OWN_FOCUS, "never back");
+                                if moves == 0 {
+                                    assert_eq!(connection_key, PEER_FOCUS, "the busiest focus");
+                                } else {
+                                    assert!(new_focus_lost, "moved again with no new loss");
+                                }
+                                moves += 1;
+                            }
+                            if matches!(event, PoolEvent::OwnConnectionLost { .. }) {
+                                assert!(moves == 0 || new_focus_lost, "given up after moving away");
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
         }
-    }
 }
 
 /// Found by the identity property: a membership that lapses and returns
@@ -2014,4 +2134,613 @@ async fn a_member_present_under_both_identities_keeps_the_other_s_media() {
             .get("both-bob", MediaStreamKind::Camera)
             .is_some()
     );
+}
+
+// ---- one connection per SFU room and identity (spec 067) -----------------
+
+/// A second JWT service in front of the SFU that `PEER_FOCUS` leads to.
+const OTHER_FOCUS: &str = "https://jwt-c.example.org";
+/// A third one.
+const THIRD_FOCUS: &str = "https://jwt-d.example.org";
+
+fn unreachable(key: &str) -> PoolEvent {
+    PoolEvent::ConnectionState {
+        connection_key: key.into(),
+        state: ConnectionState::Unreachable,
+    }
+}
+
+/// 067 R1, R15, R17: two keys whose tokens are for one SFU room and identity
+/// are one connection. Each key still asked for its own token.
+#[tokio::test(start_paused = true)]
+async fn two_keys_for_one_sfu_room_and_identity_share_one_connection() {
+    let mut fx = Fixture::new();
+    fx.same_connection(OTHER_FOCUS, PEER_FOCUS);
+    fx.pool.apply_snapshot(&[member_on("carol", PEER_FOCUS)]);
+    fx.drain().await;
+    let events = fx.pool.apply_snapshot(&[
+        member_on("carol", PEER_FOCUS),
+        member_on("dave", OTHER_FOCUS),
+    ]);
+    assert!(events.is_empty());
+    assert!(fx.drain().await.is_empty(), "nothing degrades");
+
+    assert_eq!(fx.resolves(PEER_FOCUS), 1);
+    assert_eq!(fx.resolves(OTHER_FOCUS), 1, "its own token was asked for");
+    assert_eq!(fx.connects(PEER_FOCUS), 1);
+    assert_eq!(fx.connects(OTHER_FOCUS), 0, "no second connection");
+}
+
+/// 067 R3: the check is on what the tokens say, whichever arrives first.
+#[tokio::test(start_paused = true)]
+async fn the_key_whose_token_arrives_first_connects_whatever_the_order() {
+    let mut fx = Fixture::new();
+    fx.same_connection(OTHER_FOCUS, PEER_FOCUS);
+    let slow = fx.gate(&format!("resolve {PEER_FOCUS}"));
+    fx.pool.apply_snapshot(&[
+        member_on("carol", PEER_FOCUS),
+        member_on("dave", OTHER_FOCUS),
+    ]);
+    fx.drain().await;
+    assert_eq!(fx.connects(OTHER_FOCUS), 1);
+    assert_eq!(fx.connects(PEER_FOCUS), 0);
+
+    slow.send(()).unwrap();
+    fx.drain().await;
+    assert_eq!(fx.connects(OTHER_FOCUS), 1);
+    assert_eq!(fx.connects(PEER_FOCUS), 0, "shared, not connected");
+    assert_eq!(
+        fx.wanted(OTHER_FOCUS),
+        Some(vec!["id-carol".to_owned(), "id-dave".to_owned()])
+    );
+}
+
+/// 067 R5: the same SFU and room under another identity, or another room,
+/// is another connection.
+#[tokio::test(start_paused = true)]
+async fn another_identity_or_room_is_another_connection() {
+    for other in [
+        ResolvedConnection {
+            identity: "someone else".into(),
+            ..own_resolved(PEER_FOCUS)
+        },
+        ResolvedConnection {
+            room: "another room".into(),
+            ..own_resolved(PEER_FOCUS)
+        },
+        ResolvedConnection {
+            // Compared as the token service gave it: no normalising.
+            sfu: format!("{PEER_FOCUS}/"),
+            ..own_resolved(PEER_FOCUS)
+        },
+    ] {
+        let mut fx = Fixture::new();
+        fx.state
+            .resolved
+            .lock()
+            .unwrap()
+            .insert(OTHER_FOCUS.to_owned(), other);
+        fx.pool.apply_snapshot(&[
+            member_on("carol", PEER_FOCUS),
+            member_on("dave", OTHER_FOCUS),
+        ]);
+        fx.drain().await;
+        assert_eq!(fx.connects(PEER_FOCUS), 1);
+        assert_eq!(fx.connects(OTHER_FOCUS), 1);
+    }
+}
+
+/// 067 R7, R8: a member whose key shares another's connection is received on
+/// it, constrained on it, and reads its state.
+#[tokio::test(start_paused = true)]
+async fn a_member_on_a_shared_connection_is_received_and_reads_its_state() {
+    let mut fx = Fixture::new();
+    fx.same_connection(OTHER_FOCUS, PEER_FOCUS);
+    fx.pool.apply_snapshot(&[member_on("carol", PEER_FOCUS)]);
+    fx.drain().await;
+    fx.pool.apply_snapshot(&[
+        member_on("carol", PEER_FOCUS),
+        member_on("dave", OTHER_FOCUS),
+    ]);
+    fx.drain().await;
+    assert_eq!(
+        fx.wanted(PEER_FOCUS),
+        Some(vec!["id-carol".to_owned(), "id-dave".to_owned()])
+    );
+
+    let shared = fx.sender(PEER_FOCUS);
+    shared
+        .send(track_added("id-dave", MediaStreamKind::Camera))
+        .unwrap();
+    assert_eq!(
+        fx.drain().await,
+        vec![PoolEvent::StreamAdded {
+            member_id: "dave".into(),
+            kind: MediaStreamKind::Camera,
+        }]
+    );
+    assert!(
+        fx.pool
+            .remote_tracks()
+            .get("dave", MediaStreamKind::Camera)
+            .is_some()
+    );
+
+    fx.pool.set_constraints(
+        "dave".into(),
+        MediaStreamKind::Camera,
+        MediaConstraints::default(),
+    );
+    tokio::time::sleep(CONSTRAINTS_DEBOUNCE * 2).await;
+    fx.drain().await;
+    assert!(last_applied(&fx, "id-dave", MediaStreamKind::Camera).is_some());
+
+    shared.send(ConnectionEvent::Reconnecting).unwrap();
+    fx.drain().await;
+    assert_eq!(
+        fx.pool.member_connection("dave"),
+        Some(ConnectionState::Reconnecting)
+    );
+    shared.send(ConnectionEvent::Reconnected).unwrap();
+    fx.drain().await;
+    assert_eq!(
+        fx.pool.member_connection("dave"),
+        Some(ConnectionState::Connected)
+    );
+}
+
+/// 067 R12: a retry is checked like a first connect. A key that had a
+/// connection of its own shares another's once its token says so.
+#[tokio::test(start_paused = true)]
+async fn a_retry_is_checked_again() {
+    let mut fx = Fixture::new();
+    fx.pool.apply_snapshot(&[
+        member_on("carol", PEER_FOCUS),
+        member_on("dave", OTHER_FOCUS),
+    ]);
+    fx.drain().await;
+    assert_eq!(fx.connects(OTHER_FOCUS), 1);
+
+    fx.same_connection(OTHER_FOCUS, PEER_FOCUS);
+    fx.sender(OTHER_FOCUS)
+        .send(ConnectionEvent::Closed {
+            message: "gone".into(),
+            reason: CloseReason::Other,
+        })
+        .unwrap();
+    assert_eq!(
+        fx.drain().await,
+        vec![PoolEvent::Degraded(true), reconnecting(OTHER_FOCUS)]
+    );
+    tokio::time::sleep(BACKOFF_BASE * 2).await;
+    assert_eq!(
+        fx.drain().await,
+        vec![PoolEvent::Degraded(false), connected(OTHER_FOCUS)]
+    );
+    assert_eq!(fx.resolves(OTHER_FOCUS), 2);
+    assert_eq!(fx.connects(OTHER_FOCUS), 1, "not connected again");
+    assert_eq!(
+        fx.wanted(PEER_FOCUS),
+        Some(vec!["id-carol".to_owned(), "id-dave".to_owned()])
+    );
+    assert_eq!(
+        fx.pool.member_connection("dave"),
+        Some(ConnectionState::Connected)
+    );
+}
+
+/// 067 R10, R16: a shared connection stays while anyone is carried on it,
+/// whoever's key it was opened for, and closes after the last one left.
+#[tokio::test(start_paused = true)]
+async fn a_shared_connection_stays_until_its_last_member_left() {
+    let mut fx = Fixture::new();
+    fx.same_connection(OTHER_FOCUS, PEER_FOCUS);
+    fx.pool.apply_snapshot(&[member_on("carol", PEER_FOCUS)]);
+    fx.drain().await;
+    fx.pool.apply_snapshot(&[
+        member_on("carol", PEER_FOCUS),
+        member_on("dave", OTHER_FOCUS),
+    ]);
+    fx.drain().await;
+
+    // The member it was opened for leaves; the other is still carried.
+    fx.pool.apply_snapshot(&[member_on("dave", OTHER_FOCUS)]);
+    tokio::time::sleep(IDLE_GRACE * 2).await;
+    fx.drain().await;
+    assert!(fx.state.closes.lock().unwrap().is_empty());
+    assert_eq!(fx.wanted(PEER_FOCUS), Some(vec!["id-dave".to_owned()]));
+    assert_eq!(
+        fx.pool.member_connection("dave"),
+        Some(ConnectionState::Connected)
+    );
+    assert_eq!(fx.connects(PEER_FOCUS) + fx.connects(OTHER_FOCUS), 1);
+
+    fx.pool.apply_snapshot(&[]);
+    tokio::time::sleep(IDLE_GRACE * 2).await;
+    fx.drain().await;
+    assert_eq!(*fx.state.closes.lock().unwrap(), vec![PEER_FOCUS]);
+}
+
+/// 067 R11, R22: without a token nothing is connected and the member is on
+/// no connection, even one in whose room they sit; the token is asked for
+/// again as a failed connect is retried, and shared once it arrives.
+#[tokio::test(start_paused = true)]
+async fn a_key_without_a_token_is_on_no_connection() {
+    let mut fx = Fixture::new();
+    fx.same_connection(OTHER_FOCUS, PEER_FOCUS);
+    fx.set_token_available(OTHER_FOCUS, false);
+    fx.pool.apply_snapshot(&[member_on("carol", PEER_FOCUS)]);
+    fx.drain().await;
+    fx.pool.apply_snapshot(&[
+        member_on("carol", PEER_FOCUS),
+        member_on("dave", OTHER_FOCUS),
+    ]);
+    assert_eq!(
+        fx.drain().await,
+        vec![PoolEvent::Degraded(true), reconnecting(OTHER_FOCUS)]
+    );
+    assert_eq!(fx.connects(OTHER_FOCUS), 0);
+    assert_eq!(fx.wanted(PEER_FOCUS), Some(vec!["id-carol".to_owned()]));
+    assert_eq!(
+        fx.pool.member_connection("dave"),
+        Some(ConnectionState::Reconnecting)
+    );
+    assert_eq!(
+        fx.pool.member_connection("carol"),
+        Some(ConnectionState::Connected)
+    );
+
+    // Retried as a failed connect always was.
+    tokio::time::sleep(backoff_delay(1)).await;
+    fx.drain().await;
+    assert_eq!(fx.resolves(OTHER_FOCUS), 2);
+    tokio::time::sleep(backoff_delay(2)).await;
+    fx.drain().await;
+    assert_eq!(fx.resolves(OTHER_FOCUS), 3);
+    assert_eq!(fx.connects(OTHER_FOCUS), 0);
+
+    fx.set_token_available(OTHER_FOCUS, true);
+    tokio::time::sleep(backoff_delay(3)).await;
+    assert_eq!(
+        fx.drain().await,
+        vec![PoolEvent::Degraded(false), connected(OTHER_FOCUS)]
+    );
+    assert_eq!(fx.connects(OTHER_FOCUS), 0);
+    assert_eq!(
+        fx.wanted(PEER_FOCUS),
+        Some(vec!["id-carol".to_owned(), "id-dave".to_owned()])
+    );
+}
+
+/// 067 R23: a shared connection that is lost belongs to no single key. Each
+/// key that led to it asks for its token again, and the first to get one
+/// reopens it, here not the one it was opened for.
+#[tokio::test(start_paused = true)]
+async fn a_lost_shared_connection_is_reopened_by_the_first_key_with_a_token() {
+    let mut fx = Fixture::new();
+    fx.same_connection(OTHER_FOCUS, PEER_FOCUS);
+    fx.pool.apply_snapshot(&[member_on("carol", PEER_FOCUS)]);
+    fx.drain().await;
+    fx.pool.apply_snapshot(&[
+        member_on("carol", PEER_FOCUS),
+        member_on("dave", OTHER_FOCUS),
+    ]);
+    fx.drain().await;
+    assert_eq!(fx.connects(PEER_FOCUS), 1);
+
+    fx.set_token_available(PEER_FOCUS, false);
+    fx.sender(PEER_FOCUS)
+        .send(ConnectionEvent::Closed {
+            message: "gone".into(),
+            reason: CloseReason::Other,
+        })
+        .unwrap();
+    assert_eq!(
+        fx.drain().await,
+        vec![
+            PoolEvent::Degraded(true),
+            reconnecting(PEER_FOCUS),
+            reconnecting(OTHER_FOCUS),
+        ]
+    );
+    assert_eq!(
+        fx.pool.member_connection("dave"),
+        Some(ConnectionState::Reconnecting)
+    );
+
+    tokio::time::sleep(BACKOFF_BASE * 3 / 2).await;
+    fx.drain().await;
+    assert_eq!(fx.resolves(PEER_FOCUS), 2, "asked again");
+    assert_eq!(fx.resolves(OTHER_FOCUS), 2, "asked again");
+    assert_eq!(fx.connects(PEER_FOCUS), 1);
+    assert_eq!(fx.connects(OTHER_FOCUS), 1, "the first token reopens it");
+    assert_eq!(fx.wanted(OTHER_FOCUS), Some(vec!["id-dave".to_owned()]));
+    assert_eq!(
+        fx.pool.member_connection("dave"),
+        Some(ConnectionState::Connected)
+    );
+    assert_eq!(
+        fx.pool.member_connection("carol"),
+        Some(ConnectionState::Reconnecting)
+    );
+
+    // The other key's token arrives later: it shares what is open now.
+    fx.set_token_available(PEER_FOCUS, true);
+    tokio::time::sleep(BACKOFF_MAX * 2).await;
+    fx.drain().await;
+    assert_eq!(fx.connects(PEER_FOCUS), 1, "not connected again");
+    assert_eq!(fx.connects(OTHER_FOCUS), 1);
+    assert_eq!(
+        fx.wanted(OTHER_FOCUS),
+        Some(vec!["id-carol".to_owned(), "id-dave".to_owned()])
+    );
+    assert_eq!(
+        fx.pool.member_connection("carol"),
+        Some(ConnectionState::Connected)
+    );
+}
+
+/// 067 R9, R14: our own token is for a connection a peer's key already has
+/// up. That one is closed, and ours connects only once it has closed; its
+/// members are carried by ours, and the join does not fail.
+#[tokio::test(start_paused = true)]
+async fn our_own_connection_replaces_a_peer_s_once_that_one_has_closed() {
+    let mut fx = Fixture::new();
+    fx.same_connection(PEER_FOCUS, OWN_FOCUS);
+    fx.pool
+        .apply_snapshot(&[member_on("own", OWN_FOCUS), member_on("carol", PEER_FOCUS)]);
+    fx.drain().await;
+    assert_eq!(fx.connects(PEER_FOCUS), 1);
+    fx.sender(PEER_FOCUS)
+        .send(track_added("id-carol", MediaStreamKind::Camera))
+        .unwrap();
+    fx.drain().await;
+
+    let closing = fx.gate(&format!("close {PEER_FOCUS}"));
+    let mut events = fx.connect_own();
+    events.extend(fx.drain().await);
+    assert!(events.contains(&PoolEvent::StreamRemoved {
+        member_id: "carol".into(),
+        kind: MediaStreamKind::Camera,
+    }));
+    assert!(
+        fx.state.reconnects.lock().unwrap().is_empty(),
+        "ours waits for the close"
+    );
+    assert_eq!(
+        fx.pool.member_connection("carol"),
+        Some(ConnectionState::Reconnecting),
+        "carried by ours from now"
+    );
+
+    closing.send(()).unwrap();
+    events.extend(fx.drain().await);
+    assert_eq!(
+        fx.order(),
+        [
+            format!("resolve {PEER_FOCUS}"),
+            format!("connect {PEER_FOCUS}"),
+            format!("resolve {OWN_FOCUS}"),
+            format!("close {PEER_FOCUS}"),
+            format!("connect {OWN_FOCUS}"),
+        ]
+    );
+    assert_eq!(lost(&events), None, "the join does not fail");
+    assert_eq!(fx.pool.own_connection_state(), ConnectionState::Connected);
+    assert_eq!(fx.wanted(OWN_FOCUS), Some(vec!["id-carol".to_owned()]));
+    assert_eq!(
+        fx.pool.member_connection("carol"),
+        Some(ConnectionState::Connected)
+    );
+
+    fx.sender(OWN_FOCUS)
+        .send(track_added("id-carol", MediaStreamKind::Camera))
+        .unwrap();
+    assert_eq!(
+        fx.drain().await,
+        vec![PoolEvent::StreamAdded {
+            member_id: "carol".into(),
+            kind: MediaStreamKind::Camera,
+        }]
+    );
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    fx.drain().await;
+    assert_eq!(fx.connects(PEER_FOCUS), 1, "never connected again");
+    assert_eq!(*fx.state.closes.lock().unwrap(), vec![PEER_FOCUS]);
+}
+
+/// 067 R14: the peer's connect is still in flight when our token says it is
+/// ours. It is closed as it lands, and only then does ours connect, so the
+/// peer's join can never land second and evict ours.
+#[tokio::test(start_paused = true)]
+async fn our_own_connection_waits_for_a_peer_connect_still_in_flight() {
+    let mut fx = Fixture::new();
+    fx.same_connection(PEER_FOCUS, OWN_FOCUS);
+    let connecting = fx.gate(&format!("connect {PEER_FOCUS}"));
+    fx.pool
+        .apply_snapshot(&[member_on("own", OWN_FOCUS), member_on("carol", PEER_FOCUS)]);
+    fx.drain().await;
+
+    let mut events = fx.connect_own();
+    events.extend(fx.drain().await);
+    assert!(
+        fx.state.reconnects.lock().unwrap().is_empty(),
+        "ours waits for the peer's connect to land and close"
+    );
+
+    connecting.send(()).unwrap();
+    events.extend(fx.drain().await);
+    assert_eq!(
+        fx.order(),
+        [
+            format!("resolve {PEER_FOCUS}"),
+            format!("resolve {OWN_FOCUS}"),
+            format!("connect {PEER_FOCUS}"),
+            format!("close {PEER_FOCUS}"),
+            format!("connect {OWN_FOCUS}"),
+        ]
+    );
+    assert_eq!(lost(&events), None);
+    assert_eq!(fx.pool.own_connection_state(), ConnectionState::Connected);
+    assert_eq!(fx.wanted(OWN_FOCUS), Some(vec!["id-carol".to_owned()]));
+    assert_eq!(fx.connects(PEER_FOCUS), 1);
+}
+
+/// 067 R9: ours first. A peer's key that leads to it connects nothing.
+#[tokio::test(start_paused = true)]
+async fn a_peer_key_that_leads_to_our_own_connection_shares_it() {
+    let mut fx = Fixture::new();
+    fx.same_connection(PEER_FOCUS, OWN_FOCUS);
+    fx.connect_own();
+    fx.drain().await;
+    fx.pool
+        .apply_snapshot(&[member_on("own", OWN_FOCUS), member_on("carol", PEER_FOCUS)]);
+    fx.drain().await;
+    assert_eq!(fx.resolves(PEER_FOCUS), 1);
+    assert_eq!(fx.connects(PEER_FOCUS), 0);
+    assert_eq!(fx.wanted(OWN_FOCUS), Some(vec!["id-carol".to_owned()]));
+
+    fx.sender(OWN_FOCUS)
+        .send(track_added("id-carol", MediaStreamKind::Microphone))
+        .unwrap();
+    assert_eq!(
+        fx.drain().await,
+        vec![PoolEvent::StreamAdded {
+            member_id: "carol".into(),
+            kind: MediaStreamKind::Microphone,
+        }]
+    );
+}
+
+/// 067 R13, R18: the SFU closes our own connection because another one
+/// joined under its identity. The call ends at once and nothing is asked
+/// for or connected again.
+#[tokio::test(start_paused = true)]
+async fn our_own_connection_evicted_ends_the_call_at_once() {
+    let mut fx = Fixture::new();
+    fx.connect_own();
+    fx.drain().await;
+    let start = tokio::time::Instant::now();
+    fx.sender(OWN_FOCUS)
+        .send(ConnectionEvent::Closed {
+            message: "duplicate identity".into(),
+            reason: CloseReason::DuplicateIdentity,
+        })
+        .unwrap();
+    let events = fx.drain().await;
+    assert_eq!(lost(&events), Some(OwnConnectionLoss::Refused));
+    assert!(
+        !events.contains(&PoolEvent::Degraded(true)),
+        "ended, not reconnecting"
+    );
+    assert!(start.elapsed() < Duration::from_secs(1), "at once");
+    assert_eq!(fx.pool.own_connection_state(), ConnectionState::Unreachable);
+
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    fx.drain().await;
+    assert_eq!(fx.resolves(OWN_FOCUS), 1, "no token asked for again");
+    assert_eq!(fx.state.reconnects.lock().unwrap().len(), 1);
+}
+
+/// 067 R13, R19: the SFU closes a connection we do not publish on because
+/// another one joined under its identity. Its members are unreachable, the
+/// call goes on, and that connection is not opened again for the rest of
+/// the call, for a later joiner either. Any other close is still retried.
+#[tokio::test(start_paused = true)]
+async fn an_evicted_peer_connection_is_never_reconnected() {
+    let mut fx = Fixture::new();
+    fx.adopt();
+    fx.same_connection(OTHER_FOCUS, PEER_FOCUS);
+    fx.same_connection(THIRD_FOCUS, PEER_FOCUS);
+    fx.pool
+        .apply_snapshot(&[member_on("own", OWN_FOCUS), member_on("carol", PEER_FOCUS)]);
+    fx.drain().await;
+    let snapshot = vec![
+        member_on("own", OWN_FOCUS),
+        member_on("carol", PEER_FOCUS),
+        member_on("dave", OTHER_FOCUS),
+    ];
+    fx.pool.apply_snapshot(&snapshot);
+    fx.drain().await;
+    fx.sender(PEER_FOCUS)
+        .send(track_added("id-carol", MediaStreamKind::Camera))
+        .unwrap();
+    fx.drain().await;
+
+    fx.sender(PEER_FOCUS)
+        .send(ConnectionEvent::Closed {
+            message: "duplicate identity".into(),
+            reason: CloseReason::DuplicateIdentity,
+        })
+        .unwrap();
+    let events = fx.drain().await;
+    assert_eq!(
+        events,
+        vec![
+            PoolEvent::StreamRemoved {
+                member_id: "carol".into(),
+                kind: MediaStreamKind::Camera,
+            },
+            unreachable(OTHER_FOCUS),
+            unreachable(PEER_FOCUS),
+        ],
+        "no reconnecting, and the call goes on"
+    );
+    for member in ["carol", "dave"] {
+        assert_eq!(
+            fx.pool.member_connection(member),
+            Some(ConnectionState::Unreachable)
+        );
+    }
+    assert_eq!(
+        fx.pool.member_connection("own"),
+        Some(ConnectionState::Connected)
+    );
+
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert!(fx.drain().await.is_empty());
+    assert_eq!(fx.connects(PEER_FOCUS), 1, "never retried");
+    assert_eq!(fx.resolves(PEER_FOCUS), 1);
+    assert_eq!(fx.resolves(OTHER_FOCUS), 1);
+    assert_eq!(fx.connects(OTHER_FOCUS), 0);
+
+    // A later joiner whose key leads there: its token is asked for, and the
+    // connection is not opened.
+    let mut later = snapshot.clone();
+    later.push(member_on("erin", THIRD_FOCUS));
+    fx.pool.apply_snapshot(&later);
+    let events = fx.drain().await;
+    assert_eq!(events, vec![unreachable(THIRD_FOCUS)]);
+    assert_eq!(fx.resolves(THIRD_FOCUS), 1);
+    assert_eq!(fx.connects(THIRD_FOCUS), 0);
+    assert_eq!(
+        fx.pool.member_connection("erin"),
+        Some(ConnectionState::Unreachable)
+    );
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    fx.drain().await;
+    assert_eq!(fx.resolves(THIRD_FOCUS), 1, "nor asked for again");
+}
+
+/// 067 R13, R18: our own token leading to a connection the SFU evicted is
+/// not connected either, and it is the one we would publish on.
+#[tokio::test(start_paused = true)]
+async fn our_own_focus_leading_to_an_evicted_connection_ends_the_call() {
+    let mut fx = Fixture::new();
+    fx.same_connection(PEER_FOCUS, OWN_FOCUS);
+    fx.pool
+        .apply_snapshot(&[member_on("own", OWN_FOCUS), member_on("carol", PEER_FOCUS)]);
+    fx.drain().await;
+    fx.sender(PEER_FOCUS)
+        .send(ConnectionEvent::Closed {
+            message: "duplicate identity".into(),
+            reason: CloseReason::DuplicateIdentity,
+        })
+        .unwrap();
+    fx.drain().await;
+
+    let mut events = fx.connect_own();
+    events.extend(fx.drain().await);
+    assert_eq!(lost(&events), Some(OwnConnectionLoss::Refused));
+    assert!(fx.state.reconnects.lock().unwrap().is_empty());
 }

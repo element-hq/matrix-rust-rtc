@@ -332,3 +332,71 @@ async fn a_homeserver_without_get_token_ends_the_call_at_once() {
         call.call.status()
     );
 }
+
+/// Spec 067: two foci in front of one SFU room and identity. Bob's leads to
+/// the connection we publish on: one connection carries both of us, Bob's
+/// own token was still asked for, and the join does not fail (R9, R14, R17).
+/// The SFU then closes it because another connection joined under its
+/// identity: the call ends at once, and no token is asked for again (R13,
+/// R18).
+#[tokio::test(start_paused = true)]
+async fn two_foci_for_one_sfu_room_are_one_connection() {
+    let bob = Peer {
+        focus: SFU_B,
+        ..BOB
+    };
+    let call = start_scripted(&[bob], false, false, |transport| {
+        transport.same_connection(SFU_B, SFU_A)
+    })
+    .await;
+    run_for(2).await;
+    assert!(matches!(call.call.status(), CallStatus::Connected { .. }));
+    assert!(call.transport.is_connected(SFU_A));
+    assert!(!call.transport.is_connected(SFU_B), "no second connection");
+    assert_eq!(call.transport.resolves(SFU_B), 1, "its own token was asked");
+    let interruptions = call.media.engine.interruptions();
+    assert_eq!(interruptions.own_media, ConnectionState::Connected);
+    assert!(interruptions.members_reconnecting.is_empty());
+    assert!(interruptions.members_unreachable.is_empty());
+
+    let asked = (
+        call.transport.resolves(SFU_A),
+        call.transport.resolves(SFU_B),
+    );
+    let connects = (
+        call.transport.connects(SFU_A),
+        call.transport.connects(SFU_B),
+    );
+    call.transport.evict(SFU_A);
+    run_for(1).await;
+    assert!(
+        matches!(
+            call.call.status(),
+            CallStatus::Ended {
+                reason: CallEnd::ConnectionClosed {
+                    reason: ConnectionLossReason::Refused,
+                    ..
+                }
+            }
+        ),
+        "{:?}",
+        call.call.status()
+    );
+    run_for(120).await;
+    assert_eq!(
+        (
+            call.transport.resolves(SFU_A),
+            call.transport.resolves(SFU_B)
+        ),
+        asked,
+        "nothing asked for again"
+    );
+    assert_eq!(
+        (
+            call.transport.connects(SFU_A),
+            call.transport.connects(SFU_B)
+        ),
+        connects,
+        "nothing connected again"
+    );
+}

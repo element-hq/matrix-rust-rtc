@@ -51,8 +51,8 @@ use matrix_rtc_transport::livekit::{LiveKitTarget, SfuToken};
 use matrix_rtc_transport::{
     CloseReason, ConnectionContext, ConnectionEvent, FrameEncryptionState, MediaStreamKind,
     MediaTransport, OwnFocusTransport, OwnMemberClaims, QualityLimit, RemoteTrackHandle,
-    ResolvedConstraints, SpeakingParticipant, StreamDemand, TransportConnection, TransportError,
-    VideoDetail,
+    ResolvedConnection, ResolvedConstraints, SpeakingParticipant, StreamDemand,
+    TransportConnection, TransportError, VideoDetail,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -485,7 +485,7 @@ impl JsConnector {
     }
 }
 
-/// The concrete half of [`MediaTransport::connect`], returning the clonable
+/// The concrete half of [`MediaTransport::prepare`], returning the clonable
 /// connection so the caller can keep a handle to the own-focus one.
 #[async_trait(?Send)]
 impl OwnFocusTransport for JsMediaTransport {
@@ -497,22 +497,6 @@ impl OwnFocusTransport for JsMediaTransport {
 
     fn own_identity(&self, connection_key: &str, member: &OwnMemberClaims) -> Option<String> {
         matrix_rtc_transport::livekit::own_identity(connection_key, member)
-    }
-
-    async fn connect_own(
-        &self,
-        connection_key: &str,
-        ctx: &ConnectionContext,
-    ) -> Result<
-        (
-            JsTransportConnection,
-            mpsc::UnboundedReceiver<ConnectionEvent>,
-        ),
-        TransportError,
-    > {
-        let connection = self.prepare_own(connection_key, ctx);
-        let events = connection.reconnect(false).await?;
-        Ok((connection, events))
     }
 
     fn prepare_own(&self, connection_key: &str, ctx: &ConnectionContext) -> JsTransportConnection {
@@ -563,19 +547,12 @@ impl MediaTransport for JsMediaTransport {
         })
     }
 
-    async fn connect(
+    fn prepare(
         &self,
         connection_key: &str,
         ctx: &ConnectionContext,
-    ) -> Result<
-        (
-            Box<dyn TransportConnection>,
-            mpsc::UnboundedReceiver<ConnectionEvent>,
-        ),
-        TransportError,
-    > {
-        let (connection, events) = self.connect_own(connection_key, ctx).await?;
-        Ok((Box::new(connection), events))
+    ) -> Box<dyn TransportConnection> {
+        Box::new(self.prepare_own(connection_key, ctx))
     }
 }
 
@@ -677,24 +654,42 @@ impl TransportConnection for JsTransportConnection {
         }
     }
 
-    /// A new livekit-js room through the delegate, with the token of the
-    /// last connect or a fresh one; the previous room is closed.
-    async fn reconnect(
-        &self,
-        fresh_token: bool,
-    ) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
+    /// The token of the last connect, or a fresh one, and the SFU room and
+    /// identity it is for (067 R2). One that cannot be read is not kept and
+    /// not used to connect (R22).
+    async fn resolve(&self, fresh_token: bool) -> Result<ResolvedConnection, TransportError> {
         let cached = self.token.borrow().clone();
         let token = match cached {
             Some(token) if !fresh_token => token,
             _ => {
-                let token = self
-                    .connector
+                self.connector
                     .acquire_token(&self.connection_key, &self.ctx)
-                    .await?;
-                *self.token.borrow_mut() = Some(token.clone());
-                token
+                    .await?
             }
         };
+        match token.resolve() {
+            Some(resolved) => {
+                *self.token.borrow_mut() = Some(token);
+                Ok(resolved)
+            }
+            None => {
+                *self.token.borrow_mut() = None;
+                Err(TransportError::Connect(
+                    "the SFU token does not name its room and identity; not connecting with it"
+                        .into(),
+                ))
+            }
+        }
+    }
+
+    /// A new livekit-js room through the delegate, with the token last
+    /// resolved; the previous room is closed.
+    async fn reconnect(&self) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
+        let token = self
+            .token
+            .borrow()
+            .clone()
+            .ok_or_else(|| TransportError::Connect("no SFU token was obtained".into()))?;
         let (handle, events) = self
             .connector
             .connect(&self.connection_key, &token, self.ctx.e2ee)

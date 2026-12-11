@@ -40,7 +40,7 @@ use matrix_rtc_transport::pool::{
 use matrix_rtc_transport::{
     ConnectionContext, ConnectionEvent, ConnectionState, FrameEncryptionState, LocalTrackHandle,
     MediaConstraints, MediaStreamKind, MediaTransport, PublishOptions, ReceiveStats,
-    RemoteTrackHandle, TransportConnection, TransportError,
+    RemoteTrackHandle, ResolvedConnection, TransportConnection, TransportError,
 };
 
 use crate::event::{CallEvent, FrameEncryptionDiagnostic, SpeakingMember};
@@ -164,7 +164,7 @@ pub struct EngineConfig {
     pub transports: Vec<Arc<dyn MediaTransport>>,
     /// `member.id` of our own membership, used to flag the local participant.
     pub own_member_id: String,
-    /// Call-scoped context passed to [`MediaTransport::connect`].
+    /// Call-scoped context passed to [`MediaTransport::prepare`].
     pub ctx: ConnectionContext,
     /// Connection key of the focus we publish on. The engine never opens this
     /// one itself — the caller establishes it (so join can fail fast) and
@@ -214,6 +214,7 @@ enum ActorMessage {
     AdoptConnection {
         connection: Box<dyn TransportConnection>,
         events: mpsc::UnboundedReceiver<ConnectionEvent>,
+        resolved: ResolvedConnection,
     },
     /// Take the own-focus handle unconnected and connect it.
     ConnectOwn {
@@ -553,14 +554,19 @@ impl CallEngine {
     /// Hand the caller-established own-focus connection to the engine, which
     /// consumes its events and owns its lifetime from here (except closing —
     /// the caller keeps that, so a clean leave can report the close result).
+    /// `resolved` is what the token it was connected with is for, so no peer
+    /// leading to the same connection opens a second one (067 R1).
     pub fn adopt_own_connection(
         &self,
         connection: Box<dyn TransportConnection>,
         events: mpsc::UnboundedReceiver<ConnectionEvent>,
+        resolved: ResolvedConnection,
     ) {
-        let _ = self
-            .messages
-            .send(ActorMessage::AdoptConnection { connection, events });
+        let _ = self.messages.send(ActorMessage::AdoptConnection {
+            connection,
+            events,
+            resolved,
+        });
     }
 
     /// Report that a media decryption key for `identity` was imported, so the
@@ -1167,8 +1173,13 @@ impl Actor {
 
     fn handle_message(&mut self, message: ActorMessage) {
         match message {
-            ActorMessage::AdoptConnection { connection, events } => {
-                self.pool.adopt_own_connection(connection, events);
+            ActorMessage::AdoptConnection {
+                connection,
+                events,
+                resolved,
+            } => {
+                let events = self.pool.adopt_own_connection(connection, events, resolved);
+                self.apply_pool_events(events);
             }
             ActorMessage::ConnectOwn { connection } => {
                 let events = self.pool.connect_own(connection);
@@ -2194,6 +2205,13 @@ mod tests {
         unpublished: StdMutex<Vec<MediaStreamKind>>,
         /// Makes the next unpublish calls fail at the transport.
         fail_unpublish: AtomicBool,
+        /// What a key's token is for, where it is not a connection of its
+        /// own (067).
+        resolved: StdMutex<HashMap<String, matrix_rtc_transport::ResolvedConnection>>,
+        /// Whether our own handle's connects succeed.
+        own_connects: AtomicBool,
+        /// Closes and our own handle's connects, in order.
+        order: StdMutex<Vec<String>>,
     }
 
     struct FakeTransport {
@@ -2232,34 +2250,24 @@ mod tests {
             Some(format!("id-{}", member.member_id).into())
         }
 
-        async fn connect(
+        fn prepare(
             &self,
             connection_key: &str,
             _ctx: &ConnectionContext,
-        ) -> Result<
-            (
-                Box<dyn TransportConnection>,
-                mpsc::UnboundedReceiver<ConnectionEvent>,
-            ),
-            TransportError,
-        > {
-            self.state
-                .connects
-                .lock()
-                .unwrap()
-                .push(connection_key.to_owned());
-            if self.state.fail_attempts.load(Ordering::SeqCst) > 0 {
-                self.state.fail_attempts.fetch_sub(1, Ordering::SeqCst);
-                return Err(TransportError::Connect("fake failure".into()));
-            }
-            let (connection, events) = fake_connection(&self.state, connection_key);
-            Ok((connection, events))
+        ) -> Box<dyn TransportConnection> {
+            Box::new(FakeConnection {
+                key: connection_key.to_owned(),
+                state: self.state.clone(),
+                peer: true,
+            })
         }
     }
 
     struct FakeConnection {
         key: String,
         state: Arc<TransportState>,
+        /// A handle the pool prepared for a peer's focus, not our own.
+        peer: bool,
     }
 
     #[async_trait::async_trait]
@@ -2297,8 +2305,62 @@ mod tests {
             Ok(())
         }
 
+        async fn resolve(
+            &self,
+            _fresh_token: bool,
+        ) -> Result<matrix_rtc_transport::ResolvedConnection, TransportError> {
+            let resolved = self.state.resolved.lock().unwrap().get(&self.key).cloned();
+            Ok(
+                resolved.unwrap_or_else(|| matrix_rtc_transport::ResolvedConnection {
+                    sfu: self.key.clone(),
+                    room: "room".to_owned(),
+                    identity: "me".to_owned(),
+                }),
+            )
+        }
+
+        async fn reconnect(
+            &self,
+        ) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
+            if !self.peer {
+                // Our own handle: connectable only where a test says so.
+                if !self.state.own_connects.load(Ordering::SeqCst) {
+                    return Err(TransportError::Unsupported("not in this test".into()));
+                }
+                self.state
+                    .order
+                    .lock()
+                    .unwrap()
+                    .push(format!("connect own {}", self.key));
+                let (tx, rx) = mpsc::unbounded_channel();
+                self.state
+                    .senders
+                    .lock()
+                    .unwrap()
+                    .insert(self.key.clone(), tx);
+                return Ok(rx);
+            }
+            self.state.connects.lock().unwrap().push(self.key.clone());
+            if self.state.fail_attempts.load(Ordering::SeqCst) > 0 {
+                self.state.fail_attempts.fetch_sub(1, Ordering::SeqCst);
+                return Err(TransportError::Connect("fake failure".into()));
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            self.state
+                .senders
+                .lock()
+                .unwrap()
+                .insert(self.key.clone(), tx);
+            Ok(rx)
+        }
+
         async fn close(&self) -> Result<(), TransportError> {
             self.state.closes.lock().unwrap().push(self.key.clone());
+            self.state
+                .order
+                .lock()
+                .unwrap()
+                .push(format!("close {}", self.key));
             Ok(())
         }
     }
@@ -2351,6 +2413,7 @@ mod tests {
             Box::new(FakeConnection {
                 key: key.to_owned(),
                 state: state.clone(),
+                peer: false,
             }),
             rx,
         )
@@ -2800,7 +2863,15 @@ mod tests {
     /// Adopt an own-focus connection into the engine, returning its sender.
     fn adopt(fx: &Fixture) -> UnboundedSender<ConnectionEvent> {
         let (connection, events) = fake_connection(&fx.state, OWN_FOCUS);
-        fx.engine.adopt_own_connection(connection, events);
+        fx.engine.adopt_own_connection(
+            connection,
+            events,
+            ResolvedConnection {
+                sfu: OWN_FOCUS.to_owned(),
+                room: "room".to_owned(),
+                identity: "me".to_owned(),
+            },
+        );
         wait_sender(fx, OWN_FOCUS)
     }
 
@@ -5858,6 +5929,90 @@ mod tests {
                 "connected, degraded, never ended"
             );
             assert_eq!(record(&fx).members_reconnecting, ["bob"]);
+        }
+
+        /// 067 R19: a connection we do not publish on, closed by the SFU
+        /// because another one joined under its identity, is not
+        /// reconnected: its member reads unreachable, never reconnecting,
+        /// and the call goes on.
+        #[tokio::test(start_paused = true)]
+        async fn a_member_on_an_evicted_connection_is_unreachable_and_the_call_goes_on() {
+            let fx = fixture();
+            let peer = with_bob_on_a_peer_focus(&fx).await;
+            peer.send(ConnectionEvent::Closed {
+                message: "duplicate identity".to_owned(),
+                reason: matrix_rtc_transport::CloseReason::DuplicateIdentity,
+            })
+            .unwrap();
+            wait_until(|| record(&fx).members_unreachable == ["bob", "carol"]).await;
+            assert_eq!(tile(&fx, "bob").connection, ConnectionState::Unreachable);
+            assert!(record(&fx).members_reconnecting.is_empty());
+
+            tokio::time::sleep(Duration::from_secs(3_600)).await;
+            assert_eq!(connect_count(&fx, PEER_FOCUS), 1, "never retried");
+            assert_eq!(record(&fx).members_unreachable, ["bob", "carol"]);
+            assert_eq!(degraded(&fx), Some(false), "connected, never ended");
+            assert_eq!(record(&fx).own_media, ConnectionState::Connected);
+        }
+
+        /// 067 R9, R14: our own focus's token is for the connection a peer's
+        /// focus already has up. That one is closed first, ours connects
+        /// after, the member is carried by ours, and the join does not fail.
+        #[tokio::test(start_paused = true)]
+        async fn our_own_focus_replaces_a_peer_connection_to_the_same_sfu_room() {
+            let fx = fixture();
+            fx.state.own_connects.store(true, Ordering::SeqCst);
+            fx.state.resolved.lock().unwrap().insert(
+                PEER_FOCUS.to_owned(),
+                matrix_rtc_transport::ResolvedConnection {
+                    sfu: OWN_FOCUS.to_owned(),
+                    room: "room".to_owned(),
+                    identity: "me".to_owned(),
+                },
+            );
+            fx.memberships
+                .send(vec![
+                    member("own", "@alice:example.org"),
+                    member_on("bob", "@bob:example.org", PEER_FOCUS),
+                ])
+                .unwrap();
+            rostered(&fx, &["own", "bob"]).await;
+            wait_until(|| peer_sender(&fx, PEER_FOCUS).is_some()).await;
+
+            let (connection, _events) = fake_connection(&fx.state, OWN_FOCUS);
+            fx.state.senders.lock().unwrap().remove(OWN_FOCUS);
+            fx.engine.connect_own(connection);
+            wait_until(|| record(&fx).own_media == ConnectionState::Connected).await;
+
+            assert_eq!(
+                *fx.state.order.lock().unwrap(),
+                [
+                    format!("close {PEER_FOCUS}"),
+                    format!("connect own {OWN_FOCUS}"),
+                ],
+                "the peer's connection closed before ours connected"
+            );
+            assert_eq!(connect_count(&fx, PEER_FOCUS), 1);
+            wait_until(|| tile(&fx, "bob").connection == ConnectionState::Connected).await;
+
+            // Bob's media arrives over ours now.
+            wait_sender(&fx, OWN_FOCUS)
+                .send(ConnectionEvent::TrackAdded {
+                    identity: "id-bob".to_owned(),
+                    kind: MediaStreamKind::Camera,
+                    track: Arc::new(FakeTrack::new(MediaStreamKind::Camera)),
+                })
+                .unwrap();
+            wait_until(|| {
+                participant(&fx, "bob")
+                    .streams
+                    .iter()
+                    .any(|stream| stream.kind == MediaStreamKind::Camera)
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            assert_eq!(connect_count(&fx, PEER_FOCUS), 1, "not connected again");
+            assert_eq!(record(&fx).own_media, ConnectionState::Connected);
         }
 
         /// R24, C10: our own focus is taken before it is up; a publication

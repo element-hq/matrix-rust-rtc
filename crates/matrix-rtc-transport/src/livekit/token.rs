@@ -207,11 +207,11 @@ mod tests {
     /// is presented to.
     #[test]
     fn a_token_names_its_sfu_room_and_identity() {
-        let names = token("wss://sfu.example.org", claims("9fQa", "@a:x.org:DEV"))
+        let resolved = token("wss://sfu.example.org", claims("9fQa", "@a:x.org:DEV"))
             .resolve()
             .unwrap();
         assert_eq!(
-            names,
+            resolved,
             ResolvedConnection {
                 sfu: "wss://sfu.example.org".into(),
                 room: "9fQa".into(),
@@ -225,7 +225,7 @@ mod tests {
             jwt: format!("{}.{}==.{}", parts[0], parts[1], parts[2]).into(),
             url: "wss://sfu.example.org".into(),
         };
-        assert_eq!(padded.resolve(), Some(names));
+        assert_eq!(padded.resolve(), Some(resolved));
     }
 
     /// 067 R22: nothing is guessed for a token that cannot be read.

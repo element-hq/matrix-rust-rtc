@@ -10,14 +10,17 @@
 //!
 //! Every member publishes media on the focus they announced in their
 //! membership's `transports`; subscribing to them means connecting to *their*
-//! focus. The pool groups members by [`MediaTransport::connection_key`] and
-//! keeps exactly one connection per key:
+//! focus. The pool groups members by [`MediaTransport::connection_key`], which
+//! is one token request, and keeps at most one connection per key:
 //!
-//! - a key appearing in the snapshot opens a connection via
-//!   [`MediaTransport::connect`], retried with exponential backoff while
-//!   members still need it;
-//! - a key whose last member left is closed after a short idle grace (so
-//!   membership flaps don't churn connections);
+//! - a key appearing in the snapshot gets a handle
+//!   ([`MediaTransport::prepare`]) whose token is obtained
+//!   ([`TransportConnection::resolve`]) and then connected with, retried with
+//!   exponential backoff while members still need it;
+//! - a key whose token is for a connection another key already holds opens
+//!   nothing and shares that one (see below);
+//! - a connection nobody's key leads to any more is closed after a short
+//!   idle grace (so membership flaps don't churn connections);
 //! - a peer-focus connection dying tears down its members' streams and
 //!   reconnects — only the *own* focus (the one we publish on, adopted via
 //!   [`MediaPool::adopt_own_connection`]) ending is reported as lost, once
@@ -25,6 +28,27 @@
 //! - with [`PoolConfig::sfu_fallback`], our own focus down for
 //!   [`FALLBACK_GRACE`] while a peer's connection is up moves our media onto
 //!   the busiest peer focus instead (034 R25).
+//!
+//! # One connection per SFU room and identity (spec 067)
+//!
+//! Two keys can lead to the same SFU room under the same identity (two JWT
+//! services in front of one SFU), and a second connection there makes the SFU
+//! close the first. Only the token says so, so every connect, first or
+//! retry, ours or a peer's, passes one check between the token and the
+//! connect (`admit_peer`, `admit_own`), against
+//! what every other entry holds ([`ResolvedConnection`]):
+//!
+//! - nobody holds it: the entry holds it from now and connects;
+//! - another entry holds it: this one is `Shared` onto that one
+//!   and connects nothing; its members are received on the holder's
+//!   connection and read its state;
+//! - our own token is for what a peer's entry holds: that connection is
+//!   closed, and only once it has closed is ours connected (R9, R14);
+//! - the SFU closed it for a duplicate identity before: it is not connected
+//!   again for the rest of the call (R13).
+//!
+//! A shared connection we do not publish on that is lost is reopened by
+//! whichever of its keys obtains a token first (R23).
 //!
 //! # Identity mapping
 //!
@@ -56,8 +80,9 @@ use matrix_rtc_core::{JoinedMembership, LiveKitAuthFlow, RtcIdentity, RtcTranspo
 use tokio::sync::mpsc;
 
 use crate::{
-    ConnectionContext, ConnectionEvent, ConnectionState, FrameEncryptionState, MediaConstraints,
-    MediaStreamKind, MediaTransport, RemoteTrackHandle, TransportConnection, TransportError,
+    CloseReason, ConnectionContext, ConnectionEvent, ConnectionState, FrameEncryptionState,
+    MediaConstraints, MediaStreamKind, MediaTransport, RemoteTrackHandle, ResolvedConnection,
+    TransportConnection, TransportError,
 };
 
 /// How long a connection with no remaining members is kept before closing,
@@ -118,7 +143,8 @@ struct PooledTrack {
 /// identity until the membership lands.
 type PendingTracks = HashMap<String, Vec<(MediaStreamKind, PooledTrack)>>;
 
-/// What [`MediaTransport::connect`] resolves to, as carried in the inbox.
+/// What connecting a peer's handle resolves to, as carried in the inbox: the
+/// handle, now connected, and its events.
 type ConnectOutcome = Result<
     (
         Box<dyn TransportConnection>,
@@ -131,7 +157,7 @@ type ConnectOutcome = Result<
 pub struct PoolConfig {
     /// Transport backends, in descending order of preference.
     pub transports: Vec<Arc<dyn MediaTransport>>,
-    /// Session-scoped context passed to [`MediaTransport::connect`].
+    /// Session-scoped context passed to [`MediaTransport::prepare`].
     pub ctx: ConnectionContext,
     /// Connection key of the focus we publish on. The pool never opens this
     /// one itself — the owner establishes it (so a join can fail fast) and
@@ -250,7 +276,14 @@ enum Message {
         connection_key: String,
         generation: u64,
     },
-    /// A [`MediaTransport::connect`] attempt resolved.
+    /// A peer handle's token was obtained, or not: nothing is connected yet.
+    Resolved {
+        connection_key: String,
+        attempt: u32,
+        connection: Box<dyn TransportConnection>,
+        result: Result<ResolvedConnection, TransportError>,
+    },
+    /// A peer handle's connect, made after the check, resolved.
     ConnectFinished {
         connection_key: String,
         attempt: u32,
@@ -272,6 +305,13 @@ enum Message {
         kind: MediaStreamKind,
         generation: u64,
     },
+    /// Our own handle's token for an attempt was obtained, or not.
+    OwnResolved {
+        attempt: u32,
+        result: Result<ResolvedConnection, TransportError>,
+    },
+    /// The peer connection our own token displaced has closed (067 R14).
+    DisplacedSettled { epoch: u64 },
     /// An own-focus (re)connect attempt resolved.
     OwnConnectFinished {
         attempt: u32,
@@ -358,9 +398,19 @@ struct ManagedConnection {
     /// Bumped whenever the member set changes; invalidates pending idle-close
     /// timers.
     idle_generation: u64,
+    /// The connection this entry holds (067): what the token it last passed
+    /// the check with is for. Held from that check, through connecting, up
+    /// and the retries of a failed connect, until the connection is lost,
+    /// displaced or evicted, or its token cannot be obtained. No two entries
+    /// hold the same one (R1).
+    resolved: Option<ResolvedConnection>,
 }
 
 enum ConnState {
+    /// The token is being obtained; nothing is connected with it yet.
+    Resolving {
+        attempt: u32,
+    },
     Connecting {
         attempt: u32,
     },
@@ -372,6 +422,27 @@ enum ConnState {
     Backoff {
         attempt: u32,
     },
+    /// Its token is for the connection the entry `on` holds: nothing is
+    /// connected for this key, and its members are received there (067 R7).
+    /// The holder is never itself shared.
+    Shared {
+        on: String,
+    },
+    /// The SFU closed the connection this key leads to because another one
+    /// joined under its identity: not connected again (067 R13).
+    Evicted,
+}
+
+/// Our own connect waiting for the peer connection it displaced to close
+/// (067 R14).
+struct Displacement {
+    /// Stale [`Message::DisplacedSettled`]s carry an older one.
+    epoch: u64,
+    /// The own attempt that connects once the close is done.
+    own_attempt: u32,
+    /// The displaced entry's connect still in flight, by key and attempt: it
+    /// is closed when it lands, and only then is the displacement settled.
+    in_flight: Option<(String, u32)>,
 }
 
 /// One session's media connections and the identity mapping over them.
@@ -438,6 +509,12 @@ pub struct MediaPool {
     /// The peer focus our media moves to once its connection is up, while
     /// our own is still down past the grace.
     fallback_target: Option<String>,
+    /// Connections the SFU closed for a duplicate identity: never connected
+    /// again while the pool lives (067 R13).
+    evicted: HashSet<ResolvedConnection>,
+    /// The displacement our own connect is waiting on, if any.
+    displacing: Option<Displacement>,
+    displacement_epoch: u64,
     /// Events produced by the call in progress, handed back when it returns.
     out: Vec<PoolEvent>,
 }
@@ -478,6 +555,9 @@ impl MediaPool {
             sfu_fallback: config.sfu_fallback,
             signalling_reachable: true,
             fallback_target: None,
+            evicted: HashSet::new(),
+            displacing: None,
+            displacement_epoch: 0,
             out: Vec::new(),
         };
         (pool, messages_rx)
@@ -501,11 +581,62 @@ impl MediaPool {
             .members_snapshot
             .iter()
             .find(|member| member.member_id == member_id)?;
-        Some(match select_transport(&self.transports, member) {
-            None => ConnectionState::Unreachable,
-            Some((_, key)) if self.degraded_keys.contains(&key) => ConnectionState::Reconnecting,
-            Some(_) => ConnectionState::Connected,
+        let Some((_, key)) = select_transport(&self.transports, member) else {
+            return Some(ConnectionState::Unreachable);
+        };
+        // The connection their key shares is the one that carries them (067
+        // R8); one the SFU evicted is not coming back (R19).
+        Some(match self.pool.get(&key).map(|entry| &entry.state) {
+            Some(ConnState::Evicted) => ConnectionState::Unreachable,
+            _ if self.degraded_keys.contains(self.carrier(&key)) => ConnectionState::Reconnecting,
+            _ => ConnectionState::Connected,
         })
+    }
+
+    /// The key of the entry whose connection carries `key`'s members: the
+    /// one it is shared onto, else itself (067 R7).
+    fn carrier<'a>(&'a self, key: &'a str) -> &'a str {
+        match self.pool.get(key).map(|entry| &entry.state) {
+            Some(ConnState::Shared { on }) => on,
+            _ => key,
+        }
+    }
+
+    /// Everyone whose media the connection of `key` carries: its own members
+    /// and those of every entry shared onto it (067 R7, R10).
+    fn carried_members(&self, key: &str) -> HashSet<String> {
+        let mut members = self
+            .pool
+            .get(key)
+            .map(|entry| entry.members.clone())
+            .unwrap_or_default();
+        for entry in self.pool.values() {
+            if matches!(&entry.state, ConnState::Shared { on } if on == key) {
+                members.extend(entry.members.iter().cloned());
+            }
+        }
+        members
+    }
+
+    /// The keys of the entries shared onto `key`, sorted.
+    fn shared_onto(&self, key: &str) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .pool
+            .iter()
+            .filter(|(_, entry)| matches!(&entry.state, ConnState::Shared { on } if on == key))
+            .map(|(shared, _)| shared.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// The key of the entry holding `resolved`, if one does (067 R3): connecting,
+    /// up or between the retries of a failed connect.
+    fn holder(&self, resolved: &ResolvedConnection) -> Option<String> {
+        self.pool
+            .iter()
+            .find(|(_, entry)| entry.resolved.as_ref() == Some(resolved))
+            .map(|(key, _)| key.clone())
     }
 
     /// The state of our own media's connection (034 R23): `Connected` with no
@@ -581,12 +712,19 @@ impl MediaPool {
     /// Take ownership of the owner-established own-focus connection: its
     /// events are consumed here from now on. Closing it stays with the owner,
     /// so a clean leave can report the close result.
+    ///
+    /// `resolved` is what the token it was connected with is for (067 R2): the
+    /// entry holds it, so no peer key leading to the same connection opens a
+    /// second one (R1). A peer entry already holding it gives way to ours
+    /// (R9); had it connected first, the SFU has closed it already.
     pub fn adopt_own_connection(
         &mut self,
         connection: Box<dyn TransportConnection>,
         events: mpsc::UnboundedReceiver<ConnectionEvent>,
-    ) {
+        resolved: ResolvedConnection,
+    ) -> Vec<PoolEvent> {
         let key = connection.connection_key().to_owned();
+        let displaced = self.holder(&resolved).filter(|holder| *holder != key);
         self.connection_generation += 1;
         let generation = self.connection_generation;
         let members = self.members_on_key(&key);
@@ -609,10 +747,15 @@ impl MediaPool {
                 state: ConnState::Up { connection },
                 generation,
                 idle_generation: 0,
+                resolved: Some(resolved),
             },
         );
         self.push_wanted(&key);
+        if let Some(peer) = displaced {
+            self.displace(&peer, &key, 0);
+        }
         self.spawn_forwarder(key, generation, events);
+        std::mem::take(&mut self.out)
     }
 
     /// Take the own-focus handle before it is connected, and connect it
@@ -637,9 +780,10 @@ impl MediaPool {
                 backend: None,
                 members,
                 is_own: true,
-                state: ConnState::Connecting { attempt: 0 },
+                state: ConnState::Resolving { attempt: 0 },
                 generation: 0,
                 idle_generation: 0,
+                resolved: None,
             },
         );
         self.push_wanted(&key);
@@ -752,6 +896,7 @@ impl MediaPool {
             own.epoch += 1;
             own.lost_since = None;
         }
+        self.displacing = None;
         for (_, entry) in self.pool.drain() {
             if let ConnState::Up { connection } = entry.state
                 && !entry.is_own
@@ -784,13 +929,26 @@ impl MediaPool {
                 connection_key,
                 generation,
             } => {
-                self.connection_down(&connection_key, generation, "connection event stream ended");
+                self.connection_down(
+                    &connection_key,
+                    generation,
+                    "connection event stream ended",
+                    CloseReason::Other,
+                );
             }
+            Message::Resolved {
+                connection_key,
+                attempt,
+                connection,
+                result,
+            } => self.peer_resolved(&connection_key, attempt, connection, result),
             Message::ConnectFinished {
                 connection_key,
                 attempt,
                 result,
             } => self.connect_finished(&connection_key, attempt, result),
+            Message::OwnResolved { attempt, result } => self.own_resolved(attempt, result),
+            Message::DisplacedSettled { epoch } => self.displaced_settled(epoch),
             Message::RetryConnect {
                 connection_key,
                 attempt,
@@ -1025,10 +1183,13 @@ impl MediaPool {
         let Some(identity) = self.member_identities.get(member_id).cloned() else {
             return;
         };
+        // The connection that carries them: their key's, or the one it is
+        // shared onto (067 R7).
         let connection = self
             .pool
-            .values()
-            .find(|entry| entry.members.contains(member_id))
+            .iter()
+            .find(|(_, entry)| entry.members.contains(member_id))
+            .and_then(|(key, _)| self.pool.get(self.carrier(key)))
             .and_then(|entry| match &entry.state {
                 ConnState::Up { connection } => Some(connection.clone()),
                 _ => None,
@@ -1051,11 +1212,9 @@ impl MediaPool {
     /// after a transport-level reconnect: subscription settings are
     /// server-side state of the connection).
     fn reapply_connection_constraints(&self, key: &str) {
-        let Some(entry) = self.pool.get(key) else {
-            return;
-        };
+        let members = self.carried_members(key);
         for (member_id, kind) in self.constraints.keys() {
-            if entry.members.contains(member_id) {
+            if members.contains(member_id) {
                 self.apply_constraints_now(member_id, *kind);
             }
         }
@@ -1106,19 +1265,18 @@ impl MediaPool {
             // Any member-set change invalidates pending idle timers; an empty
             // set (re)arms one.
             entry.idle_generation += 1;
-            if entry.members.is_empty() && !entry.is_own {
-                log::debug!("peer focus {key} has no members left; arming the idle timer");
-                let idle_generation = entry.idle_generation;
-                let messages = self.messages_tx.clone();
-                let key = key.clone();
-                rt::spawn(async move {
-                    rt::sleep(IDLE_GRACE).await;
-                    let _ = messages.send(PoolMessage(Message::CloseIfIdle {
-                        connection_key: key,
-                        idle_generation,
-                    }));
-                });
-            }
+        }
+        // An entry with no connection of its own goes with its last member:
+        // one shared onto another's connection, or one the SFU evicted.
+        self.pool.retain(|_, entry| {
+            !entry.members.is_empty()
+                || !matches!(entry.state, ConnState::Shared { .. } | ConnState::Evicted)
+        });
+        // A connection stays while anyone is carried on it, whoever's key it
+        // was opened for (067 R10, R16).
+        let keys: Vec<String> = self.pool.keys().cloned().collect();
+        for key in keys {
+            self.arm_idle_timer(&key);
         }
 
         for (key, (backend, members)) in desired {
@@ -1137,9 +1295,10 @@ impl MediaPool {
                     backend: Some(backend),
                     members,
                     is_own: false,
-                    state: ConnState::Connecting { attempt: 0 },
+                    state: ConnState::Resolving { attempt: 0 },
                     generation: 0,
                     idle_generation: 0,
+                    resolved: None,
                 },
             );
             self.start_connect(&key, 0);
@@ -1151,22 +1310,43 @@ impl MediaPool {
         }
     }
 
-    /// Tells the connection on `key` whom to receive: the identities of the
-    /// members it serves, never ours. A peer connection still connecting is
-    /// told once it is up; our own handle takes it at any time and keeps it
-    /// across reconnects.
-    fn push_wanted(&self, key: &str) {
+    /// Arms the idle timer of the peer entry `key` if its connection carries
+    /// nobody: after a snapshot, or when the last key shared onto it left.
+    fn arm_idle_timer(&self, key: &str) {
         let Some(entry) = self.pool.get(key) else {
             return;
         };
+        if entry.is_own || !self.carried_members(key).is_empty() {
+            return;
+        }
+        log::debug!("peer focus {key} has no members left; arming the idle timer");
+        let idle_generation = entry.idle_generation;
+        let key = key.to_owned();
+        let messages = self.messages_tx.clone();
+        rt::spawn(async move {
+            rt::sleep(IDLE_GRACE).await;
+            let _ = messages.send(PoolMessage(Message::CloseIfIdle {
+                connection_key: key,
+                idle_generation,
+            }));
+        });
+    }
+
+    /// Tells the connection on `key` whom to receive: the identities of the
+    /// members it carries, its own and those of the keys shared onto it
+    /// (067 R7), never ours. A member whose key has no token is on no
+    /// connection's list, even one in whose room they sit (067 R11). A peer
+    /// connection still connecting is told once it is up; our own handle
+    /// takes it at any time and keeps it across reconnects.
+    fn push_wanted(&self, key: &str) {
         let Some(connection) = self.connection_to_tell(key) else {
             return;
         };
         // Before the identities: a connection subscribes as soon as it is
         // told whom to receive, and video must not go out first.
         connection.set_receive_video(self.receive_video);
-        let mut identities: Vec<String> = entry
-            .members
+        let mut identities: Vec<String> = self
+            .carried_members(key)
             .iter()
             .filter_map(|member_id| self.member_identities.get(member_id))
             .flat_map(|identity| identity.candidates().map(str::to_owned))
@@ -1187,7 +1367,9 @@ impl MediaPool {
         }
     }
 
-    /// Spawn a connect attempt for an existing pool entry.
+    /// Start an attempt for an existing peer entry: a new handle, whose token
+    /// is asked for (067 R17: every key asks for its own, whatever it looks
+    /// like). Nothing is connected until the token passed the check.
     fn start_connect(&mut self, key: &str, attempt: u32) {
         let Some(entry) = self.pool.get_mut(key) else {
             return;
@@ -1195,18 +1377,148 @@ impl MediaPool {
         let Some(backend) = entry.backend.clone() else {
             return;
         };
-        entry.state = ConnState::Connecting { attempt };
+        let was_shared = match &entry.state {
+            ConnState::Shared { on } => Some(on.clone()),
+            _ => None,
+        };
+        entry.state = ConnState::Resolving { attempt };
+        if let Some(carrier) = was_shared {
+            // Its members are not received there until its token says so
+            // again (067 R11). A carrier left with nobody closes after the
+            // grace, unless the token leads back to it.
+            self.push_wanted(&carrier);
+            self.arm_idle_timer(&carrier);
+        }
 
-        let ctx = self.ctx.clone();
+        let connection = backend.prepare(key, &self.ctx);
         let messages = self.messages_tx.clone();
         let key = key.to_owned();
         rt::spawn(async move {
-            let result = backend.connect(&key, &ctx).await;
-            let _ = messages.send(PoolMessage(Message::ConnectFinished {
+            let result = connection.resolve(false).await;
+            let _ = messages.send(PoolMessage(Message::Resolved {
                 connection_key: key,
                 attempt,
+                connection,
                 result,
             }));
+        });
+    }
+
+    /// A peer handle's token arrived, or failed to.
+    fn peer_resolved(
+        &mut self,
+        key: &str,
+        attempt: u32,
+        connection: Box<dyn TransportConnection>,
+        result: Result<ResolvedConnection, TransportError>,
+    ) {
+        let current = self.pool.get(key).is_some_and(
+            |entry| matches!(entry.state, ConnState::Resolving { attempt: a } if a == attempt),
+        );
+        if !current {
+            // The handle was never connected: dropping it is all there is.
+            return;
+        }
+        if self.carried_members(key).is_empty() {
+            self.pool.remove(key);
+            self.clear_degraded(key);
+            return;
+        }
+        match result {
+            Ok(resolved) => self.admit_peer(key, attempt, connection, resolved),
+            Err(error) => {
+                // No token, no connection: what this entry held is free for
+                // whichever key gets one (067 R11, R22).
+                self.release(key);
+                self.connect_failed(key, attempt, error);
+            }
+        }
+    }
+
+    /// The one way a peer's handle is connected (067 R3, R12): with the token
+    /// it is about to present, checked against what every entry holds. Run
+    /// on every attempt; the verdict is never kept.
+    fn admit_peer(
+        &mut self,
+        key: &str,
+        attempt: u32,
+        connection: Box<dyn TransportConnection>,
+        resolved: ResolvedConnection,
+    ) {
+        log::debug!(
+            "the token for {key} is for room {} on {}",
+            resolved.room,
+            resolved.sfu
+        );
+        let held = self.pool.get(key).and_then(|entry| entry.resolved.clone());
+        if held.is_some_and(|held| held != resolved) {
+            self.release(key);
+        }
+        if self.evicted.contains(&resolved) {
+            log::warn!("{key} leads to a connection the SFU evicted: not connecting it again");
+            self.set_evicted(key);
+            return;
+        }
+        match self.holder(&resolved) {
+            // Whoever holds it, our own focus or another member's, connecting
+            // or up: no second connection (067 R1, R9, R15).
+            Some(holder) if holder != key => {
+                log::info!("{key} leads to the connection of {holder}: sharing it");
+                let entry = self.pool.get_mut(key).expect("entry checked by the caller");
+                entry.state = ConnState::Shared { on: holder.clone() };
+                self.clear_degraded(key);
+                self.push_wanted(&holder);
+            }
+            _ => {
+                let entry = self.pool.get_mut(key).expect("entry checked by the caller");
+                entry.resolved = Some(resolved);
+                entry.state = ConnState::Connecting { attempt };
+                let messages = self.messages_tx.clone();
+                let key = key.to_owned();
+                rt::spawn(async move {
+                    let result = match connection.reconnect().await {
+                        Ok(events) => Ok((connection, events)),
+                        Err(error) => Err(error),
+                    };
+                    let _ = messages.send(PoolMessage(Message::ConnectFinished {
+                        connection_key: key,
+                        attempt,
+                        result,
+                    }));
+                });
+            }
+        }
+    }
+
+    /// `key` no longer holds a connection: the entries shared onto it ask for
+    /// their own tokens again, at once, and the first to get one holds it.
+    fn release(&mut self, key: &str) {
+        if let Some(entry) = self.pool.get_mut(key) {
+            entry.resolved = None;
+        }
+        for shared in self.shared_onto(key) {
+            self.mark_degraded(&shared);
+            self.start_connect(&shared, 0);
+        }
+    }
+
+    /// `key` leads to a connection the SFU closed for a duplicate identity:
+    /// its members are unreachable, and nothing is retried (067 R13, R19).
+    fn set_evicted(&mut self, key: &str) {
+        let Some(entry) = self.pool.get_mut(key) else {
+            return;
+        };
+        entry.resolved = None;
+        entry.state = ConnState::Evicted;
+        let unneeded = entry.members.is_empty();
+        self.clear_degraded(key);
+        if unneeded {
+            self.pool.remove(key);
+            return;
+        }
+        self.out.push(PoolEvent::ConnectionState {
+            connection_key: key.to_owned(),
+            state: ConnectionState::Unreachable,
         });
     }
 
@@ -1217,7 +1529,7 @@ impl MediaPool {
         if !matches!(entry.state, ConnState::Backoff { attempt: a } if a == attempt) {
             return;
         }
-        if entry.members.is_empty() && !entry.is_own {
+        if !entry.is_own && self.carried_members(key).is_empty() {
             self.pool.remove(key);
             self.clear_degraded(key);
             return;
@@ -1229,7 +1541,10 @@ impl MediaPool {
         let Some(entry) = self.pool.get(key) else {
             return;
         };
-        if entry.idle_generation != idle_generation || !entry.members.is_empty() || entry.is_own {
+        if entry.idle_generation != idle_generation
+            || entry.is_own
+            || !self.carried_members(key).is_empty()
+        {
             return;
         }
         log::debug!("closing idle connection {key}");
@@ -1256,11 +1571,28 @@ impl MediaPool {
             }
         };
 
+        // The connect of the entry our own token displaced: closed as it
+        // lands, and ours waits for that close (067 R14).
+        if let Some(displacing) = self.displacing.as_mut()
+            && displacing
+                .in_flight
+                .as_ref()
+                .is_some_and(|(k, a)| k == key && *a == attempt)
+        {
+            displacing.in_flight = None;
+            let epoch = displacing.epoch;
+            match result {
+                Ok((connection, _events)) => self.close_displaced(Arc::from(connection), epoch),
+                Err(_) => self.displaced_settled(epoch),
+            }
+            return;
+        }
+
         let (still_needed, matches_attempt) = match self.pool.get(key) {
             // The group emptied and was removed while connecting.
             None => (false, false),
             Some(entry) => (
-                !entry.members.is_empty() || entry.is_own,
+                entry.is_own || !self.carried_members(key).is_empty(),
                 matches!(entry.state, ConnState::Connecting { attempt: a } if a == attempt),
             ),
         };
@@ -1290,10 +1622,20 @@ impl MediaPool {
                 self.clear_degraded(key);
                 self.peer_up(key);
             }
+            // The entry keeps what it holds across the retries of a failed
+            // connect: the keys shared onto it wait for it.
+            Err(error) => self.connect_failed(key, attempt, error),
+        }
+    }
+
+    /// An attempt for the peer entry `key` failed, at its token or at the
+    /// SFU: retried with capped backoff, for as long as it has members.
+    fn connect_failed(&mut self, key: &str, attempt: u32, error: TransportError) {
+        match error {
             // A subscription the backend can take another way (spec 049
             // R13): its members regroup onto the other connection, and this
             // one, left empty, is dropped at its retry.
-            Err(error) if self.subscription_regroups(key) => {
+            error if self.subscription_regroups(key) => {
                 log::warn!("connecting to {key} failed: {error}; regrouping its members");
                 let entry = self.pool.get_mut(key).expect("entry checked above");
                 entry.state = ConnState::Backoff {
@@ -1304,10 +1646,10 @@ impl MediaPool {
             }
             // About our homeserver, not this SFU: no connection can be had,
             // so retrying this one is pointless and the call is over (R44).
-            Err(TransportError::TokenEndpointUnsupported(message)) => {
+            TransportError::TokenEndpointUnsupported(message) => {
                 self.token_endpoint_unsupported(message);
             }
-            Err(error) => {
+            error => {
                 log::warn!("connecting to {key} failed (attempt {attempt}): {error}");
                 self.mark_degraded(key);
                 let next = attempt + 1;
@@ -1345,7 +1687,7 @@ impl MediaPool {
     /// A live connection is gone (transport `Closed` event or its event
     /// stream ending). Own focus ⇒ reported lost; peer focus ⇒ tear down its
     /// members' streams and reconnect while still needed.
-    fn connection_down(&mut self, key: &str, generation: u64, message: &str) {
+    fn connection_down(&mut self, key: &str, generation: u64, message: &str, reason: CloseReason) {
         let Some(entry) = self.pool.get(key) else {
             return;
         };
@@ -1355,17 +1697,81 @@ impl MediaPool {
 
         self.unmapped.retain(|_, on| on != key);
         let is_own = entry.is_own;
-        let members_left = entry.members.is_empty();
         self.drop_pending_from(key);
         if is_own && self.own.is_none() {
             self.give_up_own(OwnConnectionLoss::Budget, message.to_owned());
             return;
         }
-        if is_own {
-            log::warn!("own-focus connection {key} is gone ({message}); reconnecting");
-        } else {
-            log::warn!("peer-focus connection {key} is gone ({message}); reconnecting");
+        let evicted = reason == CloseReason::DuplicateIdentity;
+        log::warn!(
+            "{}-focus connection {key} is gone ({message}); {}",
+            if is_own { "own" } else { "peer" },
+            if evicted {
+                "another connection joined under its identity, so it is not reconnected"
+            } else {
+                "reconnecting"
+            },
+        );
+        self.drop_tracks_from(key);
+        if evicted {
+            self.connection_evicted(key, is_own, message);
+            return;
         }
+        self.mark_degraded(key);
+
+        if is_own {
+            // The transport gave up; we have not. At once, then on backoff,
+            // within the budget that started at the loss (034 R24). It keeps
+            // what it holds: the keys shared onto it wait for it (067 R9).
+            self.start_own_loss();
+            self.spawn_own_attempt(0);
+            return;
+        }
+        if self.carried_members(key).is_empty() {
+            self.pool.remove(key);
+            self.clear_degraded(key);
+            return;
+        }
+        // The connection belongs to no single key (067 R23): this entry lets
+        // go of it, and every key that led to it asks for its own token
+        // again. The first to get one passes the check and reopens it; the
+        // others share it again as theirs arrive. One whose members all left
+        // is dropped at its retry.
+        let mut keys = self.shared_onto(key);
+        keys.insert(0, key.to_owned());
+        for retry in keys {
+            let entry = self.pool.get_mut(&retry).expect("listed from the pool");
+            entry.resolved = None;
+            entry.state = ConnState::Backoff { attempt: 0 };
+            self.mark_degraded(&retry);
+            self.schedule_retry(&retry, 0, backoff_delay(0));
+        }
+    }
+
+    /// The SFU closed the connection of `key` because another one joined
+    /// under its identity (067 R13): reconnecting would evict that one in
+    /// turn, so it is remembered and never connected again. Ours: the call
+    /// ends at once (R18). A peer's: everyone it carried is unreachable, and
+    /// the call goes on (R19, the exception to 034 R30).
+    fn connection_evicted(&mut self, key: &str, is_own: bool, message: &str) {
+        if let Some(resolved) = self.pool.get(key).and_then(|entry| entry.resolved.clone()) {
+            self.evicted.insert(resolved);
+        }
+        for shared in self.shared_onto(key) {
+            self.set_evicted(&shared);
+        }
+        if is_own {
+            self.give_up_own(
+                OwnConnectionLoss::Refused,
+                format!("another connection joined the SFU under our identity ({message})"),
+            );
+        } else {
+            self.set_evicted(key);
+        }
+    }
+
+    /// The streams that came over `key` are gone with its connection.
+    fn drop_tracks_from(&mut self, key: &str) {
         let mut lost: Vec<(String, MediaStreamKind)> = self
             .tracks
             .lock()
@@ -1380,23 +1786,6 @@ impl MediaPool {
         for (member_id, kind) in lost {
             self.remove_track(&member_id, kind, key, None);
         }
-        self.mark_degraded(key);
-
-        if is_own {
-            // The transport gave up; we have not. At once, then on backoff,
-            // within the budget that started at the loss (034 R24).
-            self.start_own_loss();
-            self.spawn_own_attempt(0);
-            return;
-        }
-        if members_left {
-            self.pool.remove(key);
-            self.clear_degraded(key);
-            return;
-        }
-        let entry = self.pool.get_mut(key).expect("entry checked above");
-        entry.state = ConnState::Backoff { attempt: 0 };
-        self.schedule_retry(key, 0, backoff_delay(0));
     }
 
     fn spawn_forwarder(
@@ -1554,13 +1943,13 @@ impl MediaPool {
                 // resumed connection may have lost them.
                 self.reapply_connection_constraints(connection_key);
             }
-            ConnectionEvent::Closed { message, .. } => {
+            ConnectionEvent::Closed { message, reason } => {
                 let generation = self
                     .pool
                     .get(connection_key)
                     .map(|entry| entry.generation)
                     .unwrap_or_default();
-                self.connection_down(connection_key, generation, &message);
+                self.connection_down(connection_key, generation, &message, reason);
             }
         }
     }
@@ -1632,7 +2021,7 @@ impl MediaPool {
         let fresh_token = std::mem::take(&mut own.refetch_next);
         let connection = own.connection.clone();
         if let Some(entry) = self.pool.get_mut(&key) {
-            entry.state = ConnState::Connecting { attempt };
+            entry.state = ConnState::Resolving { attempt };
         }
         log::info!(
             "connecting our own focus {key} (attempt {attempt}{})",
@@ -1640,7 +2029,172 @@ impl MediaPool {
         );
         let messages = self.messages_tx.clone();
         rt::spawn(async move {
-            let result = connection.reconnect(fresh_token).await;
+            let result = connection.resolve(fresh_token).await;
+            let _ = messages.send(PoolMessage(Message::OwnResolved { attempt, result }));
+        });
+    }
+
+    /// Our own handle's token for `attempt` arrived, or failed to.
+    fn own_resolved(&mut self, attempt: u32, result: Result<ResolvedConnection, TransportError>) {
+        let Some(key) = self.own_connection_key.clone() else {
+            return;
+        };
+        let current = self.pool.get(&key).is_some_and(
+            |entry| matches!(entry.state, ConnState::Resolving { attempt: a } if a == attempt),
+        );
+        if !current || self.own.is_none() {
+            return;
+        }
+        match result {
+            Ok(resolved) => self.admit_own(&key, attempt, resolved),
+            Err(error) => self.own_attempt_failed(attempt, error),
+        }
+    }
+
+    /// The one way our own handle is connected (067 R3, R12), on every
+    /// attempt: with the token it is about to present, which is the one for
+    /// the transport our membership names, checked against what every entry
+    /// holds. Ours wins over a peer's entry whichever token came first (R9).
+    fn admit_own(&mut self, key: &str, attempt: u32, resolved: ResolvedConnection) {
+        log::debug!(
+            "the token for our own focus is for room {} on {}",
+            resolved.room,
+            resolved.sfu
+        );
+        let held = self.pool.get(key).and_then(|entry| entry.resolved.clone());
+        if held.is_some_and(|held| held != resolved) {
+            self.release(key);
+        }
+        if self.evicted.contains(&resolved) {
+            // Not reconnected for the rest of the call (R13), and it is the
+            // one we would publish on (R18).
+            self.give_up_own(
+                OwnConnectionLoss::Refused,
+                "the SFU closed this connection because another one joined under its identity"
+                    .to_owned(),
+            );
+            return;
+        }
+        let displaced = self.holder(&resolved).filter(|holder| holder != key);
+        let entry = self.pool.get_mut(key).expect("entry checked by the caller");
+        entry.resolved = Some(resolved);
+        entry.state = ConnState::Connecting { attempt };
+        match displaced {
+            Some(peer) => self.displace(&peer, key, attempt),
+            None => self.spawn_own_connect(attempt),
+        }
+    }
+
+    /// Our own token is for the connection the peer entry `peer` holds
+    /// (067 R9): that connection goes, its members are carried by ours from
+    /// now on, and ours connects once it has closed (R14).
+    ///
+    /// The order is the point. Connecting ours while the peer's join is still
+    /// in flight can let the peer's land second, and the SFU then evicts
+    /// ours: the call would end (R18) over a duplicate we made ourselves.
+    fn displace(&mut self, peer: &str, own_key: &str, attempt: u32) {
+        log::info!(
+            "our own focus {own_key} leads to the connection of {peer}: replacing that one with ours"
+        );
+        self.unmapped.retain(|_, on| on != peer);
+        self.drop_pending_from(peer);
+        // Its members' streams end; they come back from ours.
+        self.drop_tracks_from(peer);
+        let shared = self.shared_onto(peer);
+        // Events still on their way from the old connection are stale.
+        self.connection_generation += 1;
+        let generation = self.connection_generation;
+        let entry = self.pool.get_mut(peer).expect("the holder is in the pool");
+        entry.generation = generation;
+        entry.resolved = None;
+        let previous = std::mem::replace(
+            &mut entry.state,
+            ConnState::Shared {
+                on: own_key.to_owned(),
+            },
+        );
+        for key in shared {
+            if let Some(entry) = self.pool.get_mut(&key) {
+                entry.state = ConnState::Shared {
+                    on: own_key.to_owned(),
+                };
+            }
+        }
+        // From here its members read our own connection's state, which is
+        // reconnecting until it is up.
+        self.clear_degraded(peer);
+        if self.fallback_target.as_deref() == Some(peer) {
+            self.fallback_target = None;
+        }
+        self.push_wanted(own_key);
+
+        self.displacement_epoch += 1;
+        let epoch = self.displacement_epoch;
+        let mut displacement = Displacement {
+            epoch,
+            own_attempt: attempt,
+            in_flight: None,
+        };
+        match previous {
+            ConnState::Up { connection } => {
+                self.displacing = Some(displacement);
+                self.close_displaced(connection, epoch);
+            }
+            // Its connect lands as a `ConnectFinished`, and is closed then.
+            ConnState::Connecting { attempt } => {
+                displacement.in_flight = Some((peer.to_owned(), attempt));
+                self.displacing = Some(displacement);
+            }
+            // Nothing was connected: between retries, or still at its token.
+            _ => {
+                self.displacing = Some(displacement);
+                self.displaced_settled(epoch);
+            }
+        }
+    }
+
+    /// Closes a displaced connection and reports once the close is done.
+    fn close_displaced(&self, connection: Arc<dyn TransportConnection>, epoch: u64) {
+        let messages = self.messages_tx.clone();
+        rt::spawn(async move {
+            if let Err(error) = connection.close().await {
+                log::debug!("closing the displaced connection failed: {error}");
+            }
+            let _ = messages.send(PoolMessage(Message::DisplacedSettled { epoch }));
+        });
+    }
+
+    /// The displaced connection has closed: ours connects now.
+    fn displaced_settled(&mut self, epoch: u64) {
+        let Some(displacing) = self
+            .displacing
+            .as_ref()
+            .filter(|displacing| displacing.epoch == epoch && displacing.in_flight.is_none())
+        else {
+            return;
+        };
+        let attempt = displacing.own_attempt;
+        self.displacing = None;
+        let waiting = self.own.is_some()
+            && self.own_connection_key.as_ref().is_some_and(|key| {
+                self.pool.get(key).is_some_and(|entry| {
+                    matches!(entry.state, ConnState::Connecting { attempt: a } if a == attempt)
+                })
+            });
+        if waiting {
+            self.spawn_own_connect(attempt);
+        }
+    }
+
+    /// Connects our own handle with the token that just passed the check.
+    fn spawn_own_connect(&mut self, attempt: u32) {
+        let Some(own) = self.own.as_ref() else {
+            return;
+        };
+        let connection = own.connection.clone();
+        let messages = self.messages_tx.clone();
+        rt::spawn(async move {
+            let result = connection.reconnect().await;
             let _ = messages.send(PoolMessage(Message::OwnConnectFinished { attempt, result }));
         });
     }
@@ -1682,10 +2236,21 @@ impl MediaPool {
                 self.clear_degraded(&key);
                 self.reapply_connection_constraints(&key);
             }
-            Err(TransportError::TokenEndpointUnsupported(message)) => {
+            Err(error) => self.own_attempt_failed(attempt, error),
+        }
+    }
+
+    /// An attempt at our own focus failed, at its token or at the SFU
+    /// (034 R24).
+    fn own_attempt_failed(&mut self, attempt: u32, error: TransportError) {
+        let Some(own) = self.own.as_mut() else {
+            return;
+        };
+        match error {
+            TransportError::TokenEndpointUnsupported(message) => {
                 self.token_endpoint_unsupported(message);
             }
-            Err(error) if own.budget_spent => {
+            error if own.budget_spent => {
                 log::warn!("the last attempt at our own focus failed: {error}");
                 if let TransportError::TokenRejected(message) | TransportError::Refused(message) =
                     error
@@ -1695,17 +2260,17 @@ impl MediaPool {
                     self.give_up_own_budget();
                 }
             }
-            Err(TransportError::TokenRejected(message)) if !own.token_refetched => {
+            TransportError::TokenRejected(message) if !own.token_refetched => {
                 log::warn!("our own focus rejected the token ({message}); fetching a fresh one");
                 own.token_refetched = true;
                 own.refetch_next = true;
                 self.own_backoff(attempt + 1);
             }
-            Err(TransportError::TokenRejected(message) | TransportError::Refused(message)) => {
+            TransportError::TokenRejected(message) | TransportError::Refused(message) => {
                 log::warn!("our own focus refused us: {message}");
                 self.give_up_own(OwnConnectionLoss::Refused, message);
             }
-            Err(error) => {
+            error => {
                 log::warn!("connecting our own focus failed (attempt {attempt}): {error}");
                 self.own_backoff(attempt + 1);
             }
@@ -1813,14 +2378,20 @@ impl MediaPool {
         let Some(key) = self.own_connection_key.clone() else {
             return;
         };
+        // Reported once: a peer key restarted below may fail the same way.
+        if self.own_lost {
+            return;
+        }
         log::warn!("giving up our own focus {key} ({reason:?}): {message}");
         self.fallback_target = None;
         self.unmapped.retain(|_, on| *on != key);
         self.drop_pending_from(&key);
+        let orphaned = self.shared_onto(&key);
         self.pool.remove(&key);
         self.own = None;
         self.own_lost = true;
         self.clear_degraded(&key);
+        self.reconnect_orphans(orphaned);
         self.out.push(PoolEvent::ConnectionState {
             connection_key: key,
             state: ConnectionState::Unreachable,
@@ -1860,25 +2431,23 @@ impl MediaPool {
             return;
         }
         // Ties go to the smallest key, so the choice does not depend on the
-        // map's order.
+        // map's order. Only an entry with a connection of its own: one shared
+        // onto another's has none to take over, and counts for its carrier.
         let Some(target) = self
             .pool
             .iter()
             .filter(|(key, entry)| {
                 **key != own_key
-                    && !entry.members.is_empty()
+                    && !matches!(entry.state, ConnState::Shared { .. } | ConnState::Evicted)
                     // Our media must keep the identity peers map us by.
                     && entry
                         .backend
                         .as_ref()
                         .is_some_and(|backend| backend.shares_identity(&own_key, key))
             })
-            .max_by(|(a_key, a), (b_key, b)| {
-                a.members
-                    .len()
-                    .cmp(&b.members.len())
-                    .then_with(|| b_key.cmp(a_key))
-            })
+            .map(|(key, _)| (key, self.carried_members(key).len()))
+            .filter(|(_, carried)| *carried > 0)
+            .max_by(|(a_key, a), (b_key, b)| a.cmp(b).then_with(|| b_key.cmp(a_key)))
             .map(|(key, _)| key.clone())
         else {
             return;
@@ -1935,9 +2504,14 @@ impl MediaPool {
             own.ever_up = true;
         }
 
+        let orphaned = self.shared_onto(own_key);
         self.pool.remove(own_key);
+        self.reconnect_orphans(orphaned);
         self.unmapped.retain(|_, on| on != own_key);
         self.drop_pending_from(own_key);
+        // The target keeps what it holds: our handle took its token over
+        // with its session, and our membership names its transport from now
+        // (067 R9).
         let entry = self.pool.get_mut(target).expect("checked up above");
         entry.is_own = true;
         entry.backend = None;
@@ -1957,6 +2531,24 @@ impl MediaPool {
         self.reconcile_pool();
         if !self.pool.contains_key(own_key) {
             self.clear_degraded(own_key);
+        }
+    }
+
+    /// The keys that were shared onto our own focus have no carrier now that
+    /// its entry is gone: each asks for its own token again. One whose
+    /// displaced connect is still in flight starts past that attempt, so the
+    /// two are told apart; the displacement itself still settles when that
+    /// connect lands or its close is done.
+    fn reconnect_orphans(&mut self, orphaned: Vec<String>) {
+        for key in orphaned {
+            let attempt = self
+                .displacing
+                .as_ref()
+                .and_then(|displacing| displacing.in_flight.as_ref())
+                .filter(|(in_flight, _)| *in_flight == key)
+                .map_or(0, |(_, attempt)| attempt + 1);
+            self.mark_degraded(&key);
+            self.start_connect(&key, attempt);
         }
     }
 

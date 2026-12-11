@@ -9,6 +9,8 @@
 //! (the transport giving up), restored, made to refuse us, or to reject the
 //! next tokens, and whatever the SFU would say can be sent on a live
 //! connection. Our own handle supports the fallback's take-over (034 R25).
+//! Each focus's token is for a connection of its own unless the script makes
+//! two foci lead to one (067), and a token can be made unobtainable.
 //!
 //! Behind the `testing` feature: the call SDK's scenario tests and the FFI's
 //! debug artifacts use it; nothing else should.
@@ -27,7 +29,8 @@ use tokio::sync::mpsc;
 use crate::livekit::identity_mapper;
 use crate::{
     CloseReason, ConnectionContext, ConnectionEvent, LocalTrackHandle, MediaStreamKind,
-    MediaTransport, OwnFocusTransport, PublishOptions, TransportConnection, TransportError,
+    MediaTransport, OwnFocusTransport, PublishOptions, ResolvedConnection, TransportConnection,
+    TransportError,
 };
 
 /// One focus as the script sees it.
@@ -41,8 +44,24 @@ struct Focus {
     token_rejections: u32,
     /// Every connect attempt, failed or not.
     connects: u32,
+    /// Every token request.
+    resolves: u32,
+    /// Token requests fail while set.
+    no_token: bool,
+    /// What the focus's token is for; one of its own when `None`.
+    resolved: Option<ResolvedConnection>,
     /// The live connection's events; `None` while there is none.
     events: Option<mpsc::UnboundedSender<ConnectionEvent>>,
+}
+
+/// What a focus's token is for unless the script says otherwise: a connection
+/// no other focus leads to.
+fn own_resolved(key: &str) -> ResolvedConnection {
+    ResolvedConnection {
+        sfu: key.to_owned(),
+        room: "scripted".to_owned(),
+        identity: "scripted".to_owned(),
+    }
 }
 
 #[derive(Default)]
@@ -144,6 +163,47 @@ impl ScriptedTransport {
         });
     }
 
+    /// The SFU closes `key`'s live connection because another one joined
+    /// under its identity (067 R13). The focus itself stays reachable.
+    pub fn evict(&self, key: &str) {
+        self.with_focus(key, |focus| {
+            if let Some(events) = focus.events.take() {
+                let _ = events.send(ConnectionEvent::Closed {
+                    message: "scripted duplicate identity".to_owned(),
+                    reason: CloseReason::DuplicateIdentity,
+                });
+            }
+        });
+    }
+
+    /// From now on `key`'s token is for the same SFU room and identity as
+    /// `other`'s (067): two token services in front of one SFU.
+    pub fn same_connection(&self, key: &str, other: &str) {
+        let resolved = self.with_focus(other, |focus| {
+            focus
+                .resolved
+                .clone()
+                .unwrap_or_else(|| own_resolved(other))
+        });
+        self.with_focus(key, |focus| focus.resolved = Some(resolved));
+    }
+
+    /// Whether `key`'s token can be obtained: while not, its token requests
+    /// fail and nothing is connected (067 R11).
+    pub fn set_token_available(&self, key: &str, available: bool) {
+        self.with_focus(key, |focus| focus.no_token = !available);
+    }
+
+    /// How many token requests `key` was asked for, failed or not.
+    pub fn resolves(&self, key: &str) -> u32 {
+        self.with_focus(key, |focus| focus.resolves)
+    }
+
+    /// Whether `key` has a live connection.
+    pub fn is_connected(&self, key: &str) -> bool {
+        self.with_focus(key, |focus| focus.events.is_some())
+    }
+
     /// `key` works again: connects succeed, and a connection that was only
     /// interrupted reports [`ConnectionEvent::Reconnected`].
     pub fn restore(&self, key: &str) {
@@ -212,6 +272,7 @@ impl ScriptedTransport {
         ScriptedConnection {
             prepared_for: key.to_owned(),
             current: Arc::new(Mutex::new(key.to_owned())),
+            fresh_token: Arc::new(AtomicBool::new(false)),
             transport: self.clone(),
         }
     }
@@ -250,20 +311,12 @@ impl MediaTransport for ScriptedTransport {
         })
     }
 
-    async fn connect(
+    fn prepare(
         &self,
         connection_key: &str,
         _ctx: &ConnectionContext,
-    ) -> Result<
-        (
-            Box<dyn TransportConnection>,
-            mpsc::UnboundedReceiver<ConnectionEvent>,
-        ),
-        TransportError,
-    > {
-        let connection = self.connection(connection_key);
-        let events = connection.reconnect(false).await?;
-        Ok((Box::new(connection), events))
+    ) -> Box<dyn TransportConnection> {
+        Box::new(self.connection(connection_key))
     }
 }
 
@@ -271,17 +324,6 @@ impl MediaTransport for ScriptedTransport {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl OwnFocusTransport for ScriptedTransport {
     type Connection = ScriptedConnection;
-
-    async fn connect_own(
-        &self,
-        connection_key: &str,
-        ctx: &ConnectionContext,
-    ) -> Result<(ScriptedConnection, mpsc::UnboundedReceiver<ConnectionEvent>), TransportError>
-    {
-        let connection = self.prepare_own(connection_key, ctx);
-        let events = connection.reconnect(false).await?;
-        Ok((connection, events))
-    }
 
     fn prepare_own(&self, connection_key: &str, _ctx: &ConnectionContext) -> ScriptedConnection {
         self.state
@@ -298,6 +340,8 @@ pub struct ScriptedConnection {
     prepared_for: String,
     /// The focus this handle is on now.
     current: Arc<Mutex<String>>,
+    /// Whether the token last resolved was asked for afresh.
+    fresh_token: Arc<AtomicBool>,
     transport: ScriptedTransport,
 }
 
@@ -335,10 +379,7 @@ impl TransportConnection for ScriptedConnection {
         Ok(track)
     }
 
-    async fn reconnect(
-        &self,
-        fresh_token: bool,
-    ) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
+    async fn resolve(&self, fresh_token: bool) -> Result<ResolvedConnection, TransportError> {
         let key = self.current();
         if self
             .transport
@@ -351,6 +392,19 @@ impl TransportConnection for ScriptedConnection {
                 "M_UNRECOGNIZED".to_owned(),
             ));
         }
+        self.fresh_token.store(fresh_token, Ordering::SeqCst);
+        self.transport.with_focus(&key, |focus| {
+            focus.resolves += 1;
+            if focus.no_token {
+                return Err(TransportError::Connect(format!("no token for {key}")));
+            }
+            Ok(focus.resolved.clone().unwrap_or_else(|| own_resolved(&key)))
+        })
+    }
+
+    async fn reconnect(&self) -> Result<mpsc::UnboundedReceiver<ConnectionEvent>, TransportError> {
+        let key = self.current();
+        let fresh_token = self.fresh_token.load(Ordering::SeqCst);
         self.transport.with_focus(&key, |focus| {
             focus.connects += 1;
             if focus.refused {
