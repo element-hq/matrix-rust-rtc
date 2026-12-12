@@ -27,6 +27,10 @@ wasm-pack build "$WASM_CRATE" --release --target web --out-dir "$BROWSER_OUT" --
 echo "Building node bindings..."
 wasm-pack build "$WASM_CRATE" --release --target nodejs --out-dir "$NODE_OUT" --out-name matrix_rtc_wasm
 
+# wasm-pack ignores everything it writes ("*" in each out dir's .gitignore), which npm also honours: the
+# package would ship without its bindings. pkg/ stays out of git through web/.gitignore.
+rm -f "$BROWSER_OUT/.gitignore" "$NODE_OUT/.gitignore"
+
 echo "Done. Generated bindings in:"
 echo "  $BROWSER_OUT"
 echo "  $NODE_OUT"
