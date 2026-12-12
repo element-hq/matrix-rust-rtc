@@ -124,6 +124,36 @@ describe('RTC room with real-world data', () => {
     await waitFor(async () => (await room.memberCount(SLOT_ID)) === 1, 'alice to leave');
   });
 
+  // A lobby's count follows the call without joining it (spec 045 R42).
+  it('gives the roster of the slot as it is, then each change, until closed', async () => {
+    const { host, room } = await opened([bobJoinEvent()]);
+    const subscription = await room.subscribeMembershipSnapshots(SLOT_ID);
+    const senders = (members) => members.map((member) => member.sender);
+
+    const first = await subscription.next();
+    expect(senders(first)).toEqual([BOB]);
+    expect(first[0]).toMatchObject({
+      room_id: ROOM_ID,
+      slot_id: SLOT_ID,
+      sender_device_id: 'WDQHAPEYDK',
+      member_id: 'bcab799f-abae-4d38-bf1b-77238346349a',
+      application: 'm.call',
+      can_subscribe: ['livekit'],
+    });
+
+    host._sink(ROOM_ID).onStickyEvents([bobJoinEvent(), aliceJoinEvent()]);
+    expect(senders(await subscription.next()).sort()).toEqual([ALICE, BOB].sort());
+
+    host._sink(ROOM_ID).onStickyEvents([bobJoinEvent(), aliceLeaveEvent()]);
+    expect(senders(await subscription.next())).toEqual([BOB]);
+
+    // Closing ends a pending next, and every later one.
+    const pending = subscription.next();
+    subscription.close();
+    expect(await pending).toBeNull();
+    expect(await subscription.next()).toBeNull();
+  });
+
   it('handles unknown transport types as unsupported', async () => {
     const eventWithUnknownTransport = {
       event_id: '$test',

@@ -247,6 +247,19 @@ impl WasmRtcRoom {
         Ok(self.open().await?.member_count(&slot_id).await as u32)
     }
 
+    /// Observe a slot's joined roster, without joining it, as the FFI's
+    /// `subscribe_membership_snapshots`: for a lobby whose count follows the
+    /// call (spec 045 R42). The subscription's first `next()` gives the roster
+    /// as it is now, and each later one the next roster that differs.
+    #[wasm_bindgen(js_name = subscribeMembershipSnapshots)]
+    pub async fn subscribe_membership_snapshots(
+        &self,
+        slot_id: String,
+    ) -> Result<WasmMembershipSnapshotSubscription, JsError> {
+        let receiver = self.open().await?.observe(&slot_id).await;
+        Ok(WasmMembershipSnapshotSubscription::new(receiver))
+    }
+
     /// Joins a call slot, returning our participation in it.
     ///
     /// `params`:
@@ -523,6 +536,96 @@ impl WasmRtcCall {
                 log::warn!("call: leave failed: {err}");
                 error::rtc_error(err)
             })
+    }
+}
+
+#[wasm_bindgen]
+/// A slot's joined roster, pulled with an async [`Self::next`], as the FFI's
+/// `MembershipSnapshotSubscription`. `close` ends it: a pending `next`, and
+/// every later one, resolves `null`, as they do once the room is closed.
+pub struct WasmMembershipSnapshotSubscription {
+    receiver:
+        tokio::sync::Mutex<tokio::sync::watch::Receiver<Vec<matrix_rtc_core::JoinedMembership>>>,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+impl WasmMembershipSnapshotSubscription {
+    fn new(
+        mut receiver: tokio::sync::watch::Receiver<Vec<matrix_rtc_core::JoinedMembership>>,
+    ) -> Self {
+        // The first `next` yields the roster as it is now.
+        receiver.mark_changed();
+        Self {
+            receiver: tokio::sync::Mutex::new(receiver),
+            closed: tokio::sync::watch::channel(false).0,
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl WasmMembershipSnapshotSubscription {
+    /// The current roster on the first call, then the next one that differs,
+    /// as `RtcJoinedMembership[]`; `null` once closed, or once the room is.
+    #[wasm_bindgen(unchecked_return_type = "RtcJoinedMembership[] | null")]
+    pub async fn next(&self) -> Result<JsValue, JsError> {
+        let mut closed = self.closed.subscribe();
+        if *closed.borrow_and_update() {
+            return Ok(JsValue::NULL);
+        }
+        let mut receiver = self.receiver.lock().await;
+        let changed = {
+            let changed = std::pin::pin!(receiver.changed());
+            let closing = std::pin::pin!(closed.changed());
+            match futures::future::select(changed, closing).await {
+                futures::future::Either::Left((changed, _)) => changed.is_ok(),
+                futures::future::Either::Right(_) => false,
+            }
+        };
+        if !changed || *self.closed.borrow() {
+            return Ok(JsValue::NULL);
+        }
+        let members: Vec<WasmJoinedMembership> = receiver
+            .borrow_and_update()
+            .iter()
+            .map(WasmJoinedMembership::from)
+            .collect();
+        to_js(&members).map_err(js_error)
+    }
+
+    /// Ends the subscription: a pending `next` resolves `null` at once.
+    pub fn close(&self) {
+        self.closed.send_replace(true);
+    }
+}
+
+/// One joined membership, as `RtcJoinedMembership`: the FFI's
+/// `JoinedMembership` without its transports.
+#[derive(Serialize)]
+struct WasmJoinedMembership {
+    room_id: String,
+    slot_id: String,
+    sender: String,
+    sender_device_id: Option<String>,
+    sticky_key: String,
+    member_id: String,
+    membership_event_id: Option<String>,
+    application: Option<String>,
+    can_subscribe: Vec<String>,
+}
+
+impl From<&matrix_rtc_core::JoinedMembership> for WasmJoinedMembership {
+    fn from(member: &matrix_rtc_core::JoinedMembership) -> Self {
+        Self {
+            room_id: member.room_id.clone(),
+            slot_id: member.slot_id.clone(),
+            sender: member.sender.clone(),
+            sender_device_id: member.origin.sender_device_id().map(str::to_owned),
+            sticky_key: member.sticky_key.clone(),
+            member_id: member.member_id.clone(),
+            membership_event_id: member.membership_event_id.clone(),
+            application: member.application.application_type.clone(),
+            can_subscribe: member.can_subscribe.clone(),
+        }
     }
 }
 

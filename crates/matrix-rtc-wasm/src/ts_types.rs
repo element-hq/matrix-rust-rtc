@@ -153,6 +153,21 @@ export interface RtcInterruptions {
 export type RtcStreamKind = "microphone" | "camera" | "screen_share" | "screen_share_audio" | "data";
 export type MembershipFormatMode = "msc" | "room_state";
 
+/** A member joined to a slot, as `subscribeMembershipSnapshots` gives them: the FFI's `JoinedMembership` without its transports. */
+export interface RtcJoinedMembership {
+    room_id: string;
+    slot_id: string;
+    sender: string;
+    sender_device_id: string | null;
+    sticky_key: string;
+    /** `member.id`: unique per join. */
+    member_id: string;
+    /** The member's latest membership event; it moves on every sticky refresh. */
+    membership_event_id: string | null;
+    application: string | null;
+    can_subscribe: string[];
+}
+
 /** One roster entry, as `participants()` returns it. */
 export interface RtcParticipant {
     member_id: string;
