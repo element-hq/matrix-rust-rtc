@@ -28,6 +28,13 @@ lk-jwt-service serves one SFU, so in MSC the second SFU's tokens come from
 request for that SFU is relayed to it over federation. `auth-service2`'s legacy
 endpoints keep serving `synapse` users for the room-state runs.
 
+A third homeserver, **`synapse3`** (C-S API on `localhost:8010`), shares the
+*first* SFU. Its application service, `auth-service3` (`localhost:6082`), mints
+tokens for SFU 1 as `auth-service` does. Prior to https://github.com/element-hq/lk-jwt-service/pull/295
+(and after it has been removed again), a `synapse` user and a `synapse3` user
+in one call publish on two foci whose tokens are for the same SFU room and
+identity, which the shared-SFU e2e runs need.
+
 No nginx, no TLS on the client side — this is the minimal
 subset of [Element Call's dev backend](https://github.com/element-hq/element-call)
 that the Rust e2e flow needs. Synapse's state (sqlite DB, media, signing key)
@@ -63,6 +70,9 @@ registration is open and the secrets are well-known dev values):
 | LiveKit SFU (WebSocket)       | `ws://localhost:7880`   |
 | RTC auth service 2 (lk-jwt)   | `http://localhost:6081` |
 | LiveKit SFU 2 (WebSocket)     | `ws://localhost:7890`   |
+| Synapse 2 (client-server API) | `http://localhost:8009` |
+| Synapse 3 (client-server API) | `http://localhost:8010` |
+| RTC auth service 3, for SFU 1 | `http://localhost:6082` |
 
 The second SFU + auth-service pair exists for MSC4195 **multi-SFU** scenarios
 (each participant publishing on their own focus, e.g. the two-foci e2e test);
