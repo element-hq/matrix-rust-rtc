@@ -153,6 +153,21 @@ export interface RtcInterruptions {
 export type RtcStreamKind = "microphone" | "camera" | "screen_share" | "screen_share_audio" | "data";
 export type MembershipFormatMode = "msc" | "room_state";
 
+/** A member joined to a slot, as `subscribeMembershipSnapshots` gives them: the FFI's `JoinedMembership` without its transports. */
+export interface RtcJoinedMembership {
+    room_id: string;
+    slot_id: string;
+    sender: string;
+    sender_device_id: string | null;
+    sticky_key: string;
+    /** `member.id`: unique per join. */
+    member_id: string;
+    /** The member's latest membership event; it moves on every sticky refresh. */
+    membership_event_id: string | null;
+    application: string | null;
+    can_subscribe: string[];
+}
+
 /** One roster entry, as `participants()` returns it. */
 export interface RtcParticipant {
     member_id: string;
@@ -394,14 +409,18 @@ export interface JoinParamsIn {
         manage_media_keys?: boolean;
         require_confirmed_sender?: boolean;
     };
-    /** A group call's notification, sent by the member who starts the call; one targeting nobody is refused. */
-    notify?: {
-        notification_type: "notification";
-        intent?: string;
-        lifetime_ms?: number;
-        mention_user_ids?: string[];
-        mention_room?: boolean;
-    };
+    /**
+     * A group call, the default, or a DM call. A group call's `notify` is a plain notification, sent by the member who
+     * starts the call; one targeting nobody is refused. A DM call rings with `ring` (the user chose to call; lifetime
+     * 90 s by default, at most 120 s) and reports the ringing and the pickup in `status`; without `ring` it answers a
+     * ring or joins a call in progress, and ends at once if nobody else is in it.
+     */
+    kind?:
+        | {
+              type: "group";
+              notify?: { intent?: string; lifetime_ms?: number; mention_user_ids?: string[]; mention_room?: boolean };
+          }
+        | { type: "direct"; ring?: { lifetime_ms?: number; intent?: string } };
     /** Element Call reactions and raised hand; omitted is enabled with the 3 s window. */
     reactions?: {
         enabled?: boolean;
