@@ -89,8 +89,13 @@ jobs:
 
       # The web peer's wasm bindings. The rust-cache step above covers the
       # cargo half of this build too.
+      # -f: the rust cache restores ~/.cargo/bin, and the installer keeps a
+      # wasm-pack it finds there, however old. build-bindings.sh needs one that
+      # knows `--profile`.
       - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+        run: |
+          curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh -s -- -f
+          wasm-pack --version
 
       - name: Build the wasm bindings
         run: ./web/scripts/build-bindings.sh
