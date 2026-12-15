@@ -60,6 +60,7 @@ export function mockBackendHost({
   const delayedEventsSent = [];
   const cancelledEvents = [];
   const stateEventsSent = [];
+  const roomEventsSent = [];
   /** roomId -> { subjects, sink } */
   const rooms = new Map();
   let toDevice = null;
@@ -93,7 +94,11 @@ export function mockBackendHost({
       return Promise.resolve({ event_id: eventId });
     },
     sendToDeviceMessage: () => Promise.resolve(),
-    sendRoomEvent: () => Promise.resolve({ event_id: `$room-${counter++}` }),
+    sendRoomEvent: (roomId, eventType, content) => {
+      const eventId = `$room-${counter++}`;
+      roomEventsSent.push({ roomId, eventType, content, eventId });
+      return Promise.resolve({ event_id: eventId });
+    },
     redactEvent: () => Promise.resolve(),
     subscribeRoom: (roomId, subjects, sink) => {
       rooms.set(roomId, { subjects, sink });
@@ -129,11 +134,13 @@ export function mockBackendHost({
     _getDelayedEvents: () => delayedEventsSent,
     _getCancelledEvents: () => cancelledEvents,
     _getStateEvents: () => stateEventsSent,
+    _getRoomEvents: () => roomEventsSent,
     _clear: () => {
       stickyEventsSent.length = 0;
       delayedEventsSent.length = 0;
       cancelledEvents.length = 0;
       stateEventsSent.length = 0;
+      roomEventsSent.length = 0;
     },
   };
 }

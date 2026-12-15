@@ -28,9 +28,7 @@ use matrix_sdk::event_handler::EventHandlerDropGuard;
 use matrix_sdk::room::{IncludeRelations, RelationsOptions};
 use matrix_sdk::ruma;
 use matrix_sdk::ruma::api::client::delayed_events::update_delayed_event::UpdateAction;
-use matrix_sdk::ruma::api::client::delayed_events::{
-    DelayParameters, delayed_state_event, update_delayed_event,
-};
+use matrix_sdk::ruma::api::client::delayed_events::{DelayParameters, delayed_state_event};
 use matrix_sdk::ruma::api::client::state::{get_state_events, send_state_event};
 use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
 use matrix_sdk::ruma::events::relation::RelationType;
@@ -51,14 +49,6 @@ use tokio::task::JoinHandle;
 // The sticky duration for `m.rtc.member` comes from the core
 // (`JoinSessionParams::sticky_duration_ms`), which re-sends the membership at
 // half that interval to stay in the map.
-//
-// NOTE: this host sends no delayed leave (`send_delayed_sticky_event` refuses
-// until matrix-rust-sdk#6973): a plain delayed event would fire without ending
-// the sticky membership (spec 038 R13). The core then joins on a 5 minute
-// membership lifetime, which bounds a crash (R43). Both
-// `org.matrix.msc4140.delay` and `org.matrix.msc4354.sticky_duration_ms` are
-// query parameters on the same `PUT /send`; ruma's request types cannot
-// express both yet.
 
 /// An SDK error that may carry the server's standard error body.
 trait ClientApiError: std::fmt::Display {
@@ -137,8 +127,11 @@ fn local_error(error: impl std::fmt::Display) -> CommandError {
 /// homeserver without the endpoint, `M_FORBIDDEN` one that switched it off
 /// (matrix.org's "Sending delayed events has been disallowed"). Either makes
 /// the core stop asking for the rest of the session.
-fn delayed_command_error(error: matrix_sdk::HttpError) -> CommandError {
-    match error.client_api_error_kind() {
+fn delayed_command_error(error: impl ClientApiError) -> CommandError {
+    match error
+        .client_api_error()
+        .and_then(ruma::api::error::Error::error_kind)
+    {
         Some(ErrorKind::Unrecognized | ErrorKind::Forbidden) => {
             CommandError::DelayedEventsNotSupported(error.to_string())
         }
@@ -393,21 +386,28 @@ impl MatrixBackend for SdkMatrixBackend {
             .delay_id)
     }
 
-    /// Not yet: the SDK cannot attach a sticky duration to a delayed send
-    /// (matrix-org/matrix-rust-sdk#6973), and a plain delayed event would fire
-    /// without replacing the sticky membership. The core then joins without a
-    /// dead man's switch, on a shorter membership lifetime.
+    /// The sticky leave keeps its sticky duration through the delay, so when it
+    /// fires it replaces the membership it ends (spec 038 R13). In an encrypted
+    /// room it is encrypted when scheduled, like any `send_raw`.
     async fn send_delayed_sticky_event(
         &self,
-        _room_id: String,
-        _event_type: String,
-        _content: Value,
-        _sticky_duration_ms: u64,
-        _delay_ms: u64,
+        room_id: String,
+        event_type: String,
+        content: Value,
+        sticky_duration_ms: u64,
+        delay_ms: u64,
     ) -> Result<String, CommandError> {
-        Err(CommandError::DelayedEventsNotSupported(
-            "the SDK cannot send a delayed sticky event yet (matrix-rust-sdk#6973)".to_owned(),
-        ))
+        let room = self.room(&room_id)?;
+        let event_type = wire_event_type(event_type).to_string();
+        // Returns the MSC4140 delay id, which is what restart/cancel take.
+        Ok(room
+            .send_raw(&event_type, &content)
+            .with_sticky_duration(Duration::from_millis(sticky_duration_ms))
+            .into_delayed(Duration::from_millis(delay_ms))
+            .with_request_config(rtc_request_config())
+            .await
+            .map_err(delayed_command_error)?
+            .delay_id)
     }
 
     async fn restart_delayed_event(
@@ -417,11 +417,8 @@ impl MatrixBackend for SdkMatrixBackend {
     ) -> Result<(), CommandError> {
         // MSC4140's "heartbeat ping": one request, never a moment with no
         // delayed leave armed.
-        let request =
-            update_delayed_event::msc4140_v1::Request::new(delay_id, UpdateAction::Restart);
         self.client
-            .send(request)
-            .with_request_config(rtc_request_config())
+            .update_delayed_event(delay_id, UpdateAction::Restart, Some(rtc_request_config()))
             .await
             .map_err(delayed_command_error)?;
         Ok(())
@@ -432,11 +429,8 @@ impl MatrixBackend for SdkMatrixBackend {
         _room_id: String,
         delay_id: String,
     ) -> Result<(), CommandError> {
-        let request =
-            update_delayed_event::msc4140_v1::Request::new(delay_id, UpdateAction::Cancel);
         self.client
-            .send(request)
-            .with_request_config(rtc_request_config())
+            .update_delayed_event(delay_id, UpdateAction::Cancel, Some(rtc_request_config()))
             .await
             .map_err(delayed_command_error)?;
         Ok(())
@@ -735,19 +729,10 @@ impl MatrixBackend for SdkMatrixBackend {
     }
 
     /// The homeserver's MSC4195 `get_token`, under its unstable path. TODO:
-    /// ruma 0.18 picks v1 itself once `org.matrix.msc4195.stable` is announced
-    /// (spec 049 C4); it comes with the next matrix-sdk bump.
+    /// the v1 path once ruma models it (spec 049 C4).
     async fn livekit_token(&self, request: &LiveKitTokenRequest) -> Result<String, BackendError> {
-        use ruma::api::client::rtc::livekit::get_token::msc4195 as get_token;
-
         let room_id = RoomId::parse(&request.room_id).map_err(|e| backend_error(e).permanent())?;
-        let mut sdk_request = get_token::Request::new(
-            request.url.clone(),
-            room_id,
-            request.slot_id.clone(),
-            request.member_id.clone(),
-        );
-        sdk_request.server_name = request
+        let server_name = request
             .server_name
             .as_deref()
             .map(ruma::ServerName::parse)
@@ -755,7 +740,13 @@ impl MatrixBackend for SdkMatrixBackend {
             .map_err(|e| backend_error(e).permanent())?;
         let response = self
             .client
-            .send(sdk_request)
+            .rtc_livekit_get_token(
+                request.url.clone(),
+                room_id,
+                request.slot_id.clone(),
+                request.member_id.clone(),
+                server_name,
+            )
             .await
             .map_err(|error| sdk_backend_error(&error))?;
         Ok(response.jwt)

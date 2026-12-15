@@ -5,13 +5,12 @@
 
 //! MSC4143 transport discovery as raw JSON.
 //!
-//! ruma models a `livekit` transport as `livekit_service_url` only, so its
-//! typed discovery drops the SFU `url` a transitional homeserver advertises
-//! alongside it, and fails on a homeserver advertising `url` alone. Which of
-//! the two fields is present decides how every client gets its LiveKit token,
-//! so the core must see the array exactly as served: this GETs the endpoints
-//! with the client's own HTTP client and access token and keeps each entry as
-//! a JSON value. TODO(U4): drop once ruma models the current MSC4195.
+//! The core must see the transports array exactly as served (which of `url`
+//! and `livekit_service_url` an entry carries decides how every client gets
+//! its LiveKit token), and ruma only knows the unstable endpoint: this GETs
+//! the v1 endpoint, then the unstable one, with the client's own HTTP client
+//! and access token, and keeps each entry as a JSON value. TODO(U4): drop once
+//! ruma serves the v1 endpoint.
 
 use matrix_rtc_core::BackendError;
 use matrix_sdk::Client;

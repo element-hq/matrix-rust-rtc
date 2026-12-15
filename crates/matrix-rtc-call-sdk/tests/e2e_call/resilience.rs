@@ -292,9 +292,8 @@ async fn react_during_outage(call: &LiveKitCall) {
 }
 
 /// Synapse down for 15 s under a call (R12, R19, R21), with a reaction sent
-/// by each client meanwhile (no failed send means nothing to report, and the
-/// Rust SDK backend has no keep-alive beat to fail until it can send a
-/// delayed sticky leave, matrix-rust-sdk#6973): media keeps flowing, both
+/// by each client meanwhile, so each has a failed send to report whether or
+/// not its keep-alive beat falls inside the outage: media keeps flowing, both
 /// clients report signalling unreachable and then reachable again, neither
 /// call ends, the membership count is two throughout, and bob never sees
 /// alice leave — the delayed leave Synapse may fire on its way back up is
