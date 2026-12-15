@@ -392,6 +392,8 @@ impl CallEngine {
             ranking_threshold: 0,
             speaking: HashSet::new(),
             speakers: HashMap::new(),
+            last_spoke: HashMap::new(),
+            speech_seq: 0,
             last_order: Vec::new(),
             pending_reorder: None,
             reorder_generation: 0,
@@ -790,6 +792,11 @@ struct Actor {
     speaking: HashSet<String>,
     /// Raw speaking state per member and its in-flight timer's generation.
     speakers: HashMap<String, SpeakerState>,
+    /// When each member last stopped counting as speaking, as a sequence
+    /// number from `speech_seq`: higher is more recent. Ranks a former
+    /// speaker ahead of quieter tiles in the same band (R8).
+    last_spoke: HashMap<String, u64>,
+    speech_seq: u64,
     /// The tile order consumers were last given (R11). Departed ids leave it
     /// at once; the new order replaces it when the coalesce window closes.
     last_order: Vec<TileId>,
@@ -1334,8 +1341,12 @@ impl Actor {
                 };
                 let changed = if raw {
                     self.speaking.insert(member_id)
+                } else if self.speaking.remove(&member_id) {
+                    self.speech_seq += 1;
+                    self.last_spoke.insert(member_id, self.speech_seq);
+                    true
                 } else {
-                    self.speaking.remove(&member_id)
+                    false
                 };
                 if changed {
                     self.publish_tiles();
@@ -1832,6 +1843,7 @@ impl Actor {
         self.sent_in_clear.remove(member_id);
         self.speaking.remove(member_id);
         self.speakers.remove(member_id);
+        self.last_spoke.remove(member_id);
         if let Some(participant_count) = announce {
             self.emit(CallEvent::ParticipantLeft {
                 member_id: member_id.to_owned(),
@@ -2060,6 +2072,7 @@ impl Actor {
             &self.roster,
             &self.raw_speaking(),
             &self.speaking,
+            &self.last_spoke,
             self.ranking_threshold,
         );
         self.publish_local(own);
@@ -2103,6 +2116,7 @@ impl Actor {
             &self.roster,
             &self.raw_speaking(),
             &self.speaking,
+            &self.last_spoke,
             self.ranking_threshold,
         );
         self.publish_local(own);
@@ -5047,7 +5061,27 @@ mod tests {
             "still ranked inside the cooldown"
         );
         after(400).await;
-        assert_eq!(order_ids(&fx), ["a", "b", "c"]);
+        assert_eq!(
+            order_ids(&fx),
+            ["c", "a", "b"],
+            "demoted, but ahead of the members who never spoke"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r8_the_most_recent_former_speaker_ranks_first_after_demotion() {
+        let fx = fixture();
+        let connection = with_abc_connected(&fx).await;
+        connection.send(speakers(&["b"])).unwrap();
+        after(2000).await;
+        connection.send(speakers(&[])).unwrap();
+        after(2000).await;
+        assert_eq!(order_ids(&fx), ["b", "a", "c"]);
+        connection.send(speakers(&["c"])).unwrap();
+        after(2000).await;
+        connection.send(speakers(&[])).unwrap();
+        after(2000).await;
+        assert_eq!(order_ids(&fx), ["c", "b", "a"]);
     }
 
     #[tokio::test(start_paused = true)]

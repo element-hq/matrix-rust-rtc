@@ -9,10 +9,11 @@
 //! two tiles — ranked so that a UI rendering the list in order is correct.
 //! Derived from [`Participant`]s and pure: no engine state, no clock. Both
 //! speaking sets are inputs — the raw one a tile reports, the damped one the
-//! order is ranked on; hysteresis lives in the engine.
+//! order is ranked on — and so is who stopped speaking most recently;
+//! hysteresis lives in the engine.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use matrix_rtc_transport::{ConnectionState, MediaStreamKind};
 
@@ -163,13 +164,18 @@ impl Default for DetailWindow {
 /// speaking for the order, after whatever damping the caller applies (R10).
 /// Passing one set for both ranks on the raw signal.
 ///
+/// `last_spoke` maps a `member_id` to when they last stopped counting as
+/// speaking, as any increasing number: higher is more recent. It orders
+/// tiles inside the video and no-video bands, never across them (R8).
+///
 /// With `ranking_threshold` or fewer remote tiles, the order ignores what
-/// members are doing — hand, speaking, video — so a small call never
+/// members are doing — hand, speaking, video, who spoke last — so a small call never
 /// shuffles; 0 always ranks.
 pub fn derive_tiles(
     roster: &[Participant],
     speaking: &HashSet<String>,
     ranked_speaking: &HashSet<String>,
+    last_spoke: &HashMap<String, u64>,
     ranking_threshold: u32,
 ) -> Tiles {
     let mut remote = Vec::with_capacity(roster.len());
@@ -188,7 +194,14 @@ pub fn derive_tiles(
         }
     }
     let by_activity = remote.len() > ranking_threshold as usize;
-    remote.sort_by_cached_key(|t| rank_key(t, by_activity, ranked_speaking.contains(&t.member_id)));
+    remote.sort_by_cached_key(|t| {
+        rank_key(
+            t,
+            by_activity,
+            ranked_speaking.contains(&t.member_id),
+            last_spoke.get(&t.member_id).copied(),
+        )
+    });
     Tiles { remote, own }
 }
 
@@ -244,12 +257,13 @@ fn stream(p: &Participant, kind: MediaStreamKind) -> Option<&StreamState> {
 }
 
 /// Sort key, lowest first, so R8's order comes out highest first: hero, raised
-/// hand (earliest first), speaking, video, join time (earliest first), then a
-/// tie-break that is arbitrary but identical on every client.
+/// hand (earliest first), speaking, video, last spoke (most recent first),
+/// join time (earliest first), then a tie-break that is arbitrary but
+/// identical on every client.
 ///
 /// Speaking is `ranked_speaking` — the damped signal — not the tile's own
-/// flag, which is raw. Without `by_activity`, hand, speaking and video drop
-/// out and the order is hero, then join time.
+/// flag, which is raw. Without `by_activity`, hand, speaking, video and last
+/// spoke drop out and the order is hero, then join time.
 ///
 /// `member_id` is the tie-break rather than anything local, because two
 /// clients seeing the same call must produce the same order. It is 16 random
@@ -259,11 +273,13 @@ fn rank_key(
     t: &CallTile,
     by_activity: bool,
     ranked_speaking: bool,
+    last_spoke: Option<u64>,
 ) -> (
     Reverse<bool>,
     (bool, u64),
     Reverse<bool>,
     Reverse<bool>,
+    Reverse<Option<u64>>,
     (bool, u64),
     String,
     u8,
@@ -273,6 +289,8 @@ fn rank_key(
         none_last(t.hand_raised_at_ms.filter(|_| by_activity)),
         Reverse(by_activity && ranked_speaking),
         Reverse(by_activity && t.has_video),
+        // `Reverse` puts `None` last and the highest, most recent, first.
+        Reverse(last_spoke.filter(|_| by_activity)),
         none_last(t.joined_at_ms),
         t.member_id.clone(),
         match t.kind {
@@ -328,7 +346,7 @@ mod tests {
             publishing(member("a"), MediaStreamKind::ScreenShare, false),
             member("b"),
         ];
-        let tiles = derive_tiles(&roster, &silent(), &silent(), 0);
+        let tiles = derive_tiles(&roster, &silent(), &silent(), &HashMap::new(), 0);
         assert_eq!(
             order(&tiles.remote),
             [
@@ -343,7 +361,7 @@ mod tests {
     fn r13_our_own_share_makes_no_tile() {
         let mut me = publishing(member("me"), MediaStreamKind::ScreenShare, false);
         me.is_local = true;
-        let tiles = derive_tiles(&[me], &silent(), &silent(), 0);
+        let tiles = derive_tiles(&[me], &silent(), &silent(), &HashMap::new(), 0);
         assert!(tiles.remote.is_empty());
         assert_eq!(tiles.own.as_ref().map(|t| t.kind), Some(TileKind::Person));
     }
@@ -352,7 +370,7 @@ mod tests {
     fn r7_r12_own_tile_is_beside_the_list_and_never_hero() {
         let mut me = member("me");
         me.is_local = true;
-        let tiles = derive_tiles(&[member("a"), me], &silent(), &silent(), 0);
+        let tiles = derive_tiles(&[member("a"), me], &silent(), &silent(), &HashMap::new(), 0);
         assert_eq!(order(&tiles.remote), [("a", TileKind::Person)]);
         let own = tiles.own.expect("own tile");
         assert_eq!(own.member_id, "me");
@@ -364,7 +382,7 @@ mod tests {
         let mut hand = member("hand");
         hand.hand_raised_at_ms = Some(1);
         let sharer = publishing(member("share"), MediaStreamKind::ScreenShare, false);
-        let tiles = derive_tiles(&[hand, sharer], &silent(), &silent(), 0);
+        let tiles = derive_tiles(&[hand, sharer], &silent(), &silent(), &HashMap::new(), 0);
         assert_eq!(
             tiles.remote[0].id(),
             TileId {
@@ -381,7 +399,7 @@ mod tests {
         late.hand_raised_at_ms = Some(200);
         let mut early = member("early");
         early.hand_raised_at_ms = Some(100);
-        let tiles = derive_tiles(&[late, early], &silent(), &silent(), 0);
+        let tiles = derive_tiles(&[late, early], &silent(), &silent(), &HashMap::new(), 0);
         assert_eq!(
             order(&tiles.remote),
             [("early", TileKind::Person), ("late", TileKind::Person)]
@@ -394,7 +412,13 @@ mod tests {
     #[test]
     fn r10_the_flag_is_raw_and_only_the_rank_is_damped() {
         let raw: HashSet<String> = ["b".to_string()].into();
-        let tiles = derive_tiles(&[member("a"), member("b")], &raw, &silent(), 0);
+        let tiles = derive_tiles(
+            &[member("a"), member("b")],
+            &raw,
+            &silent(),
+            &HashMap::new(),
+            0,
+        );
         assert_eq!(
             order(&tiles.remote),
             [("a", TileKind::Person), ("b", TileKind::Person)],
@@ -403,7 +427,13 @@ mod tests {
         assert!(tiles.remote[1].speaking, "but already reported speaking");
 
         let ranked: HashSet<String> = ["b".to_string()].into();
-        let tiles = derive_tiles(&[member("a"), member("b")], &silent(), &ranked, 0);
+        let tiles = derive_tiles(
+            &[member("a"), member("b")],
+            &silent(),
+            &ranked,
+            &HashMap::new(),
+            0,
+        );
         assert_eq!(tiles.remote[0].member_id, "b", "still ranked for it");
         assert!(!tiles.remote[0].speaking, "but no longer reported speaking");
     }
@@ -411,7 +441,13 @@ mod tests {
     #[test]
     fn r5_speaking_outranks_silent() {
         let speaking: HashSet<String> = ["b".to_string()].into();
-        let tiles = derive_tiles(&[member("a"), member("b")], &speaking, &speaking, 0);
+        let tiles = derive_tiles(
+            &[member("a"), member("b")],
+            &speaking,
+            &speaking,
+            &HashMap::new(),
+            0,
+        );
         assert_eq!(
             order(&tiles.remote),
             [("b", TileKind::Person), ("a", TileKind::Person)]
@@ -425,13 +461,52 @@ mod tests {
             member("a"),
             publishing(member("b"), MediaStreamKind::Camera, false),
         ];
-        let tiles = derive_tiles(&roster, &silent(), &silent(), 0);
+        let tiles = derive_tiles(&roster, &silent(), &silent(), &HashMap::new(), 0);
         assert_eq!(
             order(&tiles.remote),
             [("b", TileKind::Person), ("a", TileKind::Person)]
         );
         assert!(tiles.remote[0].has_video);
         assert!(!tiles.remote[1].has_video);
+    }
+
+    /// Issue #96: a demoted speaker keeps a place ahead of members who spoke
+    /// less recently, but only inside their band — video still outranks it.
+    #[test]
+    fn r8_last_spoke_tie_breaks_inside_the_video_and_no_video_bands() {
+        let mut roster: Vec<Participant> = ["b", "c", "d", "h", "k"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let mut p = member(id);
+                p.joined_at_ms = Some(1000 + i as u64);
+                p
+            })
+            .collect();
+        roster.push(publishing(member("v1"), MediaStreamKind::Camera, false));
+        roster.push(publishing(member("v2"), MediaStreamKind::Camera, false));
+        roster[5].joined_at_ms = Some(1);
+        roster[6].joined_at_ms = Some(2);
+        // h spoke, then k spoke more recently, then v2.
+        let last_spoke: HashMap<String, u64> =
+            [("h".into(), 1), ("k".into(), 2), ("v2".into(), 3)].into();
+        let tiles = derive_tiles(&roster, &silent(), &silent(), &last_spoke, 0);
+        let ids: Vec<&str> = tiles.remote.iter().map(|t| t.member_id.as_str()).collect();
+        assert_eq!(ids, ["v2", "v1", "k", "h", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn at_or_below_the_threshold_last_spoke_does_not_move_a_tile() {
+        let mut early = member("early");
+        early.joined_at_ms = Some(1000);
+        let mut late = member("late");
+        late.joined_at_ms = Some(2000);
+        let last_spoke: HashMap<String, u64> = [("late".into(), 1)].into();
+        let tiles = derive_tiles(&[late, early], &silent(), &silent(), &last_spoke, 2);
+        assert_eq!(
+            order(&tiles.remote),
+            [("early", TileKind::Person), ("late", TileKind::Person)]
+        );
     }
 
     #[test]
@@ -442,7 +517,7 @@ mod tests {
         late.joined_at_ms = Some(2000);
         late.hand_raised_at_ms = Some(1);
         let speaking: HashSet<String> = ["late".to_string()].into();
-        let tiles = derive_tiles(&[late, early], &speaking, &speaking, 2);
+        let tiles = derive_tiles(&[late, early], &speaking, &speaking, &HashMap::new(), 2);
         assert_eq!(
             order(&tiles.remote),
             [("early", TileKind::Person), ("late", TileKind::Person)]
@@ -457,7 +532,7 @@ mod tests {
         early.joined_at_ms = Some(1000);
         let mut sharer = publishing(member("sharer"), MediaStreamKind::ScreenShare, false);
         sharer.joined_at_ms = Some(2000);
-        let tiles = derive_tiles(&[early, sharer], &silent(), &silent(), 3);
+        let tiles = derive_tiles(&[early, sharer], &silent(), &silent(), &HashMap::new(), 3);
         assert_eq!(
             order(&tiles.remote),
             [
@@ -476,7 +551,7 @@ mod tests {
         late.joined_at_ms = Some(2000);
         let speaking: HashSet<String> = ["late".to_string()].into();
         // Spotlight: one tile shown, so two tiles are ranked.
-        let tiles = derive_tiles(&[early, late], &speaking, &speaking, 1);
+        let tiles = derive_tiles(&[early, late], &speaking, &speaking, &HashMap::new(), 1);
         assert_eq!(
             order(&tiles.remote),
             [("late", TileKind::Person), ("early", TileKind::Person)]
@@ -507,7 +582,7 @@ mod tests {
             joined_early,
             sharer,
         ];
-        let tiles = derive_tiles(&roster, &speaking, &speaking, 0);
+        let tiles = derive_tiles(&roster, &speaking, &speaking, &HashMap::new(), 0);
         assert_eq!(
             order(&tiles.remote),
             [
@@ -530,8 +605,8 @@ mod tests {
     #[test]
     fn c2_order_is_total_and_deterministic_without_join_times() {
         let roster = [member("c"), member("a"), member("b")];
-        let first = derive_tiles(&roster, &silent(), &silent(), 0);
-        let again = derive_tiles(&roster, &silent(), &silent(), 0);
+        let first = derive_tiles(&roster, &silent(), &silent(), &HashMap::new(), 0);
+        let again = derive_tiles(&roster, &silent(), &silent(), &HashMap::new(), 0);
         assert_eq!(first, again);
         assert_eq!(
             order(&first.remote),
@@ -545,14 +620,15 @@ mod tests {
 
     #[test]
     fn r16_camera_identity_survives_a_share_starting_and_stopping() {
-        let before = derive_tiles(&[member("a")], &silent(), &silent(), 0);
+        let before = derive_tiles(&[member("a")], &silent(), &silent(), &HashMap::new(), 0);
         let during = derive_tiles(
             &[publishing(member("a"), MediaStreamKind::ScreenShare, false)],
             &silent(),
             &silent(),
+            &HashMap::new(),
             0,
         );
-        let after = derive_tiles(&[member("a")], &silent(), &silent(), 0);
+        let after = derive_tiles(&[member("a")], &silent(), &silent(), &HashMap::new(), 0);
         let camera = |t: &Tiles| {
             t.remote
                 .iter()
@@ -569,6 +645,7 @@ mod tests {
             &[publishing(member("a"), MediaStreamKind::ScreenShare, true)],
             &silent(),
             &silent(),
+            &HashMap::new(),
             0,
         );
         let share = &tiles.remote[0];
@@ -582,7 +659,13 @@ mod tests {
         let unmuted_mic = publishing(member("a"), MediaStreamKind::Microphone, false);
         let muted_mic = publishing(member("b"), MediaStreamKind::Microphone, true);
         let no_mic = member("c");
-        let tiles = derive_tiles(&[unmuted_mic, muted_mic, no_mic], &silent(), &silent(), 0);
+        let tiles = derive_tiles(
+            &[unmuted_mic, muted_mic, no_mic],
+            &silent(),
+            &silent(),
+            &HashMap::new(),
+            0,
+        );
         let muted: Vec<(&str, bool)> = tiles
             .remote
             .iter()
@@ -595,7 +678,7 @@ mod tests {
 
     fn ranked(n: usize) -> Vec<CallTile> {
         let roster: Vec<Participant> = (0..n).map(|i| member(&format!("m{i:03}"))).collect();
-        derive_tiles(&roster, &silent(), &silent(), 0).remote
+        derive_tiles(&roster, &silent(), &silent(), &HashMap::new(), 0).remote
     }
 
     fn ids(tiles: &[CallTile]) -> Vec<TileId> {

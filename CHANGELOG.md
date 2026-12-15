@@ -25,6 +25,7 @@ log only.
 
 ### Fixed
 
+- A speaker who stops talking keeps a place ahead of members who spoke less recently, within their video or no-video band, instead of dropping back to where they were before speaking (#96).
 - The matrix-rust-sdk backend sends the sticky delayed leave, so a crashed client's membership ends when its keep-alive lapses instead of after its membership lifetime.
 - The wasm bindings give an absent value as `null`, as their TypeScript declarations say, rather than leaving the field `undefined`: `hand_raised_position`, `unable_to_decrypt`, `loss_reason` and the rest of the participant roster, status, interruptions and events.
 - A room member publishing a membership under another member's id can no longer get that member's media keys discarded or replaced.
