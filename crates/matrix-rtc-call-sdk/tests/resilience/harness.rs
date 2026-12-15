@@ -80,6 +80,16 @@ pub struct Call {
 /// unless `own_sfu_down`, and our own entry delivered back to us, as a
 /// homeserver echoes it.
 pub async fn start(peers: &[Peer], own_sfu_down: bool, sfu_fallback: bool) -> Call {
+    start_scripted(peers, own_sfu_down, sfu_fallback, |_| {}).await
+}
+
+/// [`start`], with `script` run on the SFUs before anything connects.
+pub async fn start_scripted(
+    peers: &[Peer],
+    own_sfu_down: bool,
+    sfu_fallback: bool,
+    script: impl FnOnce(&ScriptedTransport),
+) -> Call {
     let mock = Arc::new(MockBackend::new());
     *mock.transports.lock().unwrap() = Ok(json!([{ "type": "m.livekit", "url": SFU_A }]));
     // Every deadline of the join is read from this clock: paused time moves it.
@@ -129,6 +139,7 @@ pub async fn start(peers: &[Peer], own_sfu_down: bool, sfu_fallback: bool) -> Ca
 
     let call = room.join_call(CallJoinOptions::new()).await.expect("join");
     let transport = ScriptedTransport::new();
+    script(&transport);
     if own_sfu_down {
         transport.close(SFU_A);
     }

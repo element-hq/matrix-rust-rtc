@@ -27,6 +27,9 @@ use futures_util::StreamExt;
 use livekit::e2ee::EncryptionType;
 use livekit::id::ParticipantIdentity;
 use livekit::options::TrackPublishOptions;
+// The protocol's `DisconnectReason`, which `RoomEvent::Disconnected` carries:
+// not the prelude's participant one of the same name.
+use livekit::DisconnectReason;
 use livekit::prelude::{
     LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, RemoteTrackPublication,
     RoomEvent, RtcAudioSource, TrackDimension, TrackKind, TrackPublication, TrackSource,
@@ -56,12 +59,12 @@ use matrix_rtc_core::{
 };
 use matrix_rtc_transport::livekit::transition::FlowChoice;
 use matrix_rtc_transport::{
-    AudioFrame, ConnectionContext, ConnectionEvent, FrameEncryptionState, I420Buffer,
+    AudioFrame, CloseReason, ConnectionContext, ConnectionEvent, FrameEncryptionState, I420Buffer,
     LocalTrackHandle, MediaStreamKind, MediaTransport, OwnFocusTransport, OwnMemberClaims,
     PublishOptions, QualityLimit, QualityLimitation, ReceiveStats, RemoteTrackHandle,
-    ResolvedConstraints, SendLayerStats, SendStats, SpeakingParticipant, StreamDemand,
-    TransportConnection, TransportError, VideoCodecPreference, VideoDetail, VideoFrame,
-    VideoRotation,
+    ResolvedConnection, ResolvedConstraints, SendLayerStats, SendStats, SpeakingParticipant,
+    StreamDemand, TransportConnection, TransportError, VideoCodecPreference, VideoDetail,
+    VideoFrame, VideoRotation,
 };
 
 use crate::session::LiveKitSession;
@@ -77,7 +80,7 @@ const AUDIO_CHANNELS: i32 = 1;
 
 /// The MSC4195 LiveKit backend of [`MediaTransport`].
 ///
-/// One instance serves a whole call: [`MediaTransport::connect`] can be
+/// One instance serves a whole call: [`MediaTransport::prepare`] can be
 /// invoked once per focus. Every connection has its own E2EE `KeyProvider`,
 /// since LiveKit keeps the SFU's SIF trailer there, and every key is installed
 /// in each (keys are indexed by participant identity, which is unique per
@@ -162,22 +165,6 @@ impl OwnFocusTransport for LiveKitMediaTransport {
         matrix_rtc_transport::livekit::own_identity(connection_key, member)
     }
 
-    async fn connect_own(
-        &self,
-        connection_key: &str,
-        ctx: &ConnectionContext,
-    ) -> Result<
-        (
-            LiveKitTransportConnection,
-            UnboundedReceiver<ConnectionEvent>,
-        ),
-        TransportError,
-    > {
-        let connection = self.prepare_own(connection_key, ctx);
-        let events = connection.reconnect(false).await?;
-        Ok((connection, events))
-    }
-
     fn prepare_own(
         &self,
         connection_key: &str,
@@ -217,9 +204,9 @@ impl OwnFocusTransport for LiveKitMediaTransport {
                     auto_subscribe: self.auto_subscribe,
                     config: Mutex::new(config),
                     token: Mutex::new(None),
+                    installs: Mutex::new(0),
                 },
                 wanted: Mutex::new(Default::default()),
-                installs: Mutex::new(0),
                 source_sizes: Mutex::new(Default::default()),
                 receive_video: AtomicBool::new(true),
                 desired: Mutex::new(Default::default()),
@@ -263,19 +250,12 @@ impl MediaTransport for LiveKitMediaTransport {
         })
     }
 
-    async fn connect(
+    fn prepare(
         &self,
         connection_key: &str,
         ctx: &ConnectionContext,
-    ) -> Result<
-        (
-            Box<dyn TransportConnection>,
-            UnboundedReceiver<ConnectionEvent>,
-        ),
-        TransportError,
-    > {
-        let (connection, events) = self.connect_own(connection_key, ctx).await?;
-        Ok((Box::new(connection), events))
+    ) -> Box<dyn TransportConnection> {
+        Box::new(self.prepare_own(connection_key, ctx))
     }
 }
 
@@ -312,9 +292,6 @@ struct ConnectionShared {
     /// The remote identities this connection subscribes to
     /// ([`TransportConnection::set_wanted`]); nobody until the pool says.
     wanted: Mutex<std::collections::HashSet<String>>,
-    /// Bumped by every take-over, under which a connected room is installed:
-    /// a reconnect that started before one is abandoned (034 R25).
-    installs: Mutex<u64>,
     /// Each remote video publication's full size, by track sid, as the
     /// publisher announced it: livekit overwrites `dimension()` with the last
     /// size we asked for, so it is read before our first request. One entry
@@ -355,6 +332,10 @@ struct Connector {
     config: Mutex<LiveKitTransportConfig>,
     /// The token the last connect used, reused until the SFU rejects it.
     token: Mutex<Option<SfuToken>>,
+    /// Bumped by every take-over, under which a connected room is installed
+    /// and `config` and `token` are replaced: a reconnect or token request
+    /// that started before one is abandoned (034 R25). Locked before `token`.
+    installs: Mutex<u64>,
 }
 
 impl Connector {
@@ -363,13 +344,62 @@ impl Connector {
         if let Some(token) = cached.filter(|_| !fresh) {
             return Ok(token);
         }
+        let started = *self.installs.lock().expect("installs mutex poisoned");
         let config = self.config.lock().expect("config mutex poisoned").clone();
         let acquired = acquire_token(&self.http, &config, self.backend.as_ref())
             .await
             .map_err(classify_token_error)?;
+        // A take-over meanwhile moved the handle to another focus, token
+        // included: this one is for the focus it left, and is not kept.
+        let installs = self.installs.lock().expect("installs mutex poisoned");
+        if *installs != started {
+            return Err(TransportError::Closed(
+                "abandoned: the handle took another connection over".into(),
+            ));
+        }
         *self.token.lock().expect("token mutex poisoned") = Some(acquired.clone());
         Ok(acquired)
     }
+
+    /// Obtains the token the next connect presents and reads what it is for
+    /// (067 R2, R4). One that cannot be read is not kept and not used to
+    /// connect: it counts as no token (R22).
+    async fn resolve(&self, fresh: bool) -> Result<ResolvedConnection, TransportError> {
+        let token = self.token(fresh).await?;
+        match token.resolve() {
+            Some(resolved) => Ok(resolved),
+            None => {
+                *self.token.lock().expect("token mutex poisoned") = None;
+                Err(unreadable_token())
+            }
+        }
+    }
+
+    /// The token the last [`Self::resolve`] obtained.
+    fn resolved_token(&self) -> Result<SfuToken, TransportError> {
+        self.token
+            .lock()
+            .expect("token mutex poisoned")
+            .clone()
+            .ok_or_else(|| TransportError::Connect("no SFU token was obtained".into()))
+    }
+}
+
+/// Why the SFU closed a connection, as far as the pool acts on it: another
+/// connection joining under the same identity is never reconnected (067 R13).
+fn close_reason(reason: DisconnectReason) -> CloseReason {
+    match reason {
+        DisconnectReason::DuplicateIdentity => CloseReason::DuplicateIdentity,
+        _ => CloseReason::Other,
+    }
+}
+
+/// A token that does not say which room and identity it is for (067 R22): a
+/// failure to obtain one, retried as any other.
+fn unreadable_token() -> TransportError {
+    TransportError::Connect(
+        "the SFU token does not name its room and identity; not connecting with it".into(),
+    )
 }
 
 /// A token failure: a homeserver without MSC4195's `get_token` ends the call
@@ -675,20 +705,19 @@ impl TransportConnection for LiveKitTransportConnection {
         self.apply_local_key_index(key_index);
     }
 
-    /// Connects a new room with the token of the last connect (or a fresh one)
-    /// and the same key provider, so the key ring is intact; the previous room
-    /// is closed, and our publications are carried over.
-    async fn reconnect(
-        &self,
-        fresh_token: bool,
-    ) -> Result<UnboundedReceiver<ConnectionEvent>, TransportError> {
+    /// The token of the last connect, or a fresh one, and the SFU room and
+    /// identity it is for (067 R2).
+    async fn resolve(&self, fresh_token: bool) -> Result<ResolvedConnection, TransportError> {
+        self.shared.connector.resolve(fresh_token).await
+    }
+
+    /// Connects a new room with the token last resolved and the same key
+    /// provider, so the key ring is intact; the previous room is closed, and
+    /// our publications are carried over.
+    async fn reconnect(&self) -> Result<UnboundedReceiver<ConnectionEvent>, TransportError> {
         let connector = &self.shared.connector;
-        let started = *self
-            .shared
-            .installs
-            .lock()
-            .expect("installs mutex poisoned");
-        let token = connector.token(fresh_token).await?;
+        let started = *connector.installs.lock().expect("installs mutex poisoned");
+        let token = connector.resolved_token()?;
         let connection = LiveKitSession::connect_with_options(
             &token,
             room_options(
@@ -704,11 +733,7 @@ impl TransportConnection for LiveKitTransportConnection {
 
         let session = Arc::new(connection.session);
         let previous = {
-            let installs = self
-                .shared
-                .installs
-                .lock()
-                .expect("installs mutex poisoned");
+            let installs = connector.installs.lock().expect("installs mutex poisoned");
             if *installs != started {
                 drop(installs);
                 close_room(session);
@@ -771,13 +796,9 @@ impl TransportConnection for LiveKitTransportConnection {
             config.target.describe()
         );
         let previous = {
-            let mut installs = self
-                .shared
-                .installs
-                .lock()
-                .expect("installs mutex poisoned");
-            *installs += 1;
             let connector = &self.shared.connector;
+            let mut installs = connector.installs.lock().expect("installs mutex poisoned");
+            *installs += 1;
             *connector.config.lock().expect("config mutex poisoned") = config;
             *connector.token.lock().expect("token mutex poisoned") = token;
             self.shared.session.send_replace(Some(session.clone()))
@@ -1348,6 +1369,7 @@ async fn translate_room_events(
             }
             RoomEvent::Disconnected { reason } => Some(ConnectionEvent::Closed {
                 message: format!("{reason:?}"),
+                reason: close_reason(reason),
             }),
             RoomEvent::E2eeStateChanged { participant, state } => {
                 // Media that is subscribed but never decodes is invisible
@@ -1732,6 +1754,26 @@ mod tests {
             requested_size(VideoDetail::Quality(QualityLimit::Low), Some((2, 2))),
             Some((1, 1))
         );
+    }
+
+    /// 067 R13: only the SFU saying another connection took the identity is
+    /// told apart; every other close is reconnected as before.
+    #[test]
+    fn only_a_duplicate_identity_close_is_told_apart() {
+        assert_eq!(
+            close_reason(DisconnectReason::DuplicateIdentity),
+            CloseReason::DuplicateIdentity
+        );
+        for reason in [
+            DisconnectReason::UnknownReason,
+            DisconnectReason::ServerShutdown,
+            DisconnectReason::ParticipantRemoved,
+            DisconnectReason::RoomDeleted,
+            DisconnectReason::StateMismatch,
+            DisconnectReason::JoinFailure,
+        ] {
+            assert_eq!(close_reason(reason), CloseReason::Other);
+        }
     }
 
     fn signal_client_error(status: u16) -> crate::Error {

@@ -89,8 +89,16 @@ jobs:
 
       # The web peer's wasm bindings. The rust-cache step above covers the
       # cargo half of this build too.
+      # A pinned release, not the rustwasm.github.io installer: that one still
+      # installs 0.13.1, and build-bindings.sh needs `--profile` (0.14.0).
+      # Written over whatever the rust cache restored into ~/.cargo/bin.
       - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+        env:
+          WASM_PACK: wasm-pack-v0.15.1-x86_64-unknown-linux-musl
+        run: |
+          curl -sSfL "https://github.com/wasm-bindgen/wasm-pack/releases/download/v0.15.1/$WASM_PACK.tar.gz" \
+            | tar -xz -C "$HOME/.cargo/bin" --strip-components=1 "$WASM_PACK/wasm-pack"
+          wasm-pack --version
 
       - name: Build the wasm bindings
         run: ./web/scripts/build-bindings.sh
