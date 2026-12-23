@@ -594,6 +594,31 @@ impl LiveKitTransportConnection {
         }
     }
 
+    /// Asks again for every wanted track we subscribed to and do not have.
+    ///
+    /// On a full reconnect livekit announces the peers' tracks while its closed
+    /// session is still the current one, so the request made on `TrackPublished`
+    /// goes to that session and is lost. The publication counts as desired from
+    /// then on, so [`Self::subscribe_wanted`] passes it over.
+    fn resend_lost_subscriptions(&self, session: &LiveKitSession) {
+        for (identity, participant) in session.room().remote_participants() {
+            for publication in participant.track_publications().into_values() {
+                let kind = stream_kind(publication.source(), publication.kind());
+                if publication.is_desired()
+                    && publication.track().is_none()
+                    && self.wants_stream(identity.as_str(), kind)
+                {
+                    log::debug!(
+                        "subscribing again to {identity}'s {:?} on {}",
+                        publication.source(),
+                        self.connection_key
+                    );
+                    publication.set_subscribed(true);
+                }
+            }
+        }
+    }
+
     /// Re-assert the current index on our senders, for a track published after a
     /// rotation: its cryptor is new, and new cryptors start at index 0.
     fn reassert_local_key_index(&self) {
@@ -1365,6 +1390,9 @@ async fn translate_room_events(
                 // no key for index 0 and saw none of our media. After a resume,
                 // which keeps the cryptors, this changes nothing.
                 owner.reassert_local_key_index();
+                if let Some(session) = session.upgrade() {
+                    owner.resend_lost_subscriptions(&session);
+                }
                 Some(ConnectionEvent::Reconnected)
             }
             RoomEvent::Disconnected { reason } => Some(ConnectionEvent::Closed {
@@ -1869,5 +1897,122 @@ mod tests {
             };
             assert_eq!(kind, expected, "{errcode:?} / {status}");
         }
+    }
+
+    /// A track of `identity` in `session`'s room, once it is subscribed.
+    async fn remote_audio(
+        session: &LiveKitSession,
+        identity: &str,
+        limit: std::time::Duration,
+    ) -> Option<livekit::track::RemoteAudioTrack> {
+        let deadline = tokio::time::Instant::now() + limit;
+        while tokio::time::Instant::now() < deadline {
+            let participants = session.room().remote_participants();
+            let track = participants
+                .iter()
+                .filter(|(id, _)| id.as_str() == identity)
+                .flat_map(|(_, participant)| participant.track_publications().into_values())
+                .find_map(|publication| publication.track());
+            if let Some(livekit::track::RemoteTrack::Audio(track)) = track {
+                return Some(track);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        None
+    }
+
+    /// Whether `identity`'s 440 Hz tone is received within `limit`.
+    async fn hears_tone(
+        session: &LiveKitSession,
+        identity: &str,
+        limit: std::time::Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Some(track) = remote_audio(session, identity, left).await else {
+                return false;
+            };
+            let pcm = crate::media::record_track(&track, std::time::Duration::from_secs(1)).await;
+            if crate::media::detect_tone(&pcm, crate::media::SAMPLE_RATE, 440.0) > 0.8 {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+        }
+    }
+
+    /// Needs a LiveKit server: `LIVEKIT_TEST_URL`, and tokens for one room in
+    /// `LIVEKIT_TEST_ALICE` (identity `alice`) and `LIVEKIT_TEST_BOB` (`bob`).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a LiveKit server"]
+    async fn a_wanted_track_is_received_again_after_a_full_reconnect() {
+        use std::time::Duration;
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let token = |name: &str| SfuToken {
+            jwt: env(name).into(),
+            url: env("LIVEKIT_TEST_URL"),
+        };
+
+        let bob = LiveKitSession::connect(&token("LIVEKIT_TEST_BOB"))
+            .await
+            .unwrap();
+        let _tone = crate::media::publish_tone(&bob.session, 440.0)
+            .await
+            .unwrap();
+
+        let transport = LiveKitMediaTransport::new(
+            reqwest::Client::new(),
+            Arc::new(matrix_rtc_core::testing::MockBackend::new()),
+            crate::Msc4195KeyProviders::new(),
+        );
+        let alice = transport.prepare_own(
+            "https://unused.example",
+            &ConnectionContext {
+                room_id: "!room:example.org".into(),
+                slot_id: "m.call#ROOM".into(),
+                member: OwnMemberClaims {
+                    member_id: "member".into(),
+                    user_id: "@alice:example.org".into(),
+                    device_id: "ALICE".into(),
+                },
+                e2ee: false,
+            },
+        );
+        // The token exchange is not under test.
+        *alice.shared.connector.token.lock().unwrap() = Some(token("LIVEKIT_TEST_ALICE"));
+        alice.set_wanted(&["bob".to_owned()]);
+        let mut events = alice.reconnect().await.unwrap();
+        let session = alice.current_session().unwrap();
+        assert!(
+            hears_tone(&session, "bob", Duration::from_secs(15)).await,
+            "bob is not heard before the reconnect"
+        );
+
+        session
+            .room()
+            .simulate_scenario(livekit::SimulateScenario::FullReconnect)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !matches!(events.recv().await, Some(ConnectionEvent::Reconnected)) {}
+        })
+        .await
+        .expect("no Reconnected event");
+
+        let heard = hears_tone(&session, "bob", Duration::from_secs(15)).await;
+        for participant in session.room().remote_participants().values() {
+            for publication in participant.track_publications().values() {
+                eprintln!(
+                    "after the reconnect: {} {:?} desired={} track={}",
+                    participant.identity(),
+                    publication.source(),
+                    publication.is_desired(),
+                    publication.track().is_some()
+                );
+            }
+        }
+        assert!(heard, "bob is not heard after the reconnect");
     }
 }

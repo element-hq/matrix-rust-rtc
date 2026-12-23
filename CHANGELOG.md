@@ -25,6 +25,7 @@ log only.
 
 ### Fixed
 
+- Remote tracks are subscribed again after LiveKit does a full reconnect, instead of the call showing as connected but staying silent (#101).
 - Two foci whose tokens are for the same SFU room and identity (two JWT services in front of one SFU) are one connection instead of two that evict each other; `MediaTransport::connect` is replaced by `prepare` plus `TransportConnection::resolve`, `ConnectionEvent::Closed` carries a `CloseReason`, and a member on a connection the SFU closed for a duplicate identity reads `Unreachable`.
 - The matrix-rust-sdk backend sends the sticky delayed leave, so a crashed client's membership ends when its keep-alive lapses instead of after its membership lifetime.
 - The wasm bindings give an absent value as `null`, as their TypeScript declarations say, rather than leaving the field `undefined`: `hand_raised_position`, `unable_to_decrypt`, `loss_reason` and the rest of the participant roster, status, interruptions and events.
