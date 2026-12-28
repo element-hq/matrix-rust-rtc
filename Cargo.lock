@@ -2832,6 +2832,7 @@ dependencies = [
  "matrix-rtc-transport",
  "matrix-sdk",
  "matrix-sdk-ui",
+ "proptest",
  "reqwest 0.12.28",
  "rustls",
  "serde",

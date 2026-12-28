@@ -111,6 +111,7 @@ tokio = { version = "1", features = [
 ] }
 futures-util = "0.3"
 futures-core = "0.3"
+proptest = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Argument parsing for the `load_test` example. A dev-dependency on purpose:
 # examples may use them, so clap never enters the library's dependency graph.
