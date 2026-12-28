@@ -507,9 +507,14 @@ fn local_state_dto_carries_the_share_flag() {
 fn an_unreachable_member_s_tile_says_so_over_the_ffi() {
     let mut bob = participant("bob");
     bob.connection = matrix_rtc_call_sdk::ConnectionState::Unreachable;
-    let ranked =
-        matrix_rtc_call_sdk::derive_tiles(&[bob], &Default::default(), &Default::default(), 0)
-            .remote;
+    let ranked = matrix_rtc_call_sdk::derive_tiles(
+        &[bob],
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        0,
+    )
+    .remote;
     let w = matrix_rtc_call_sdk::DetailWindow {
         offset: 0,
         len: 1,
