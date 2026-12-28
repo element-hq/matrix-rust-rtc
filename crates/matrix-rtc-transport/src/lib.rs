@@ -39,9 +39,9 @@ pub mod stream;
 pub mod testing;
 
 pub use connection::{
-    ConnectionContext, ConnectionEvent, ConnectionState, FrameEncryptionState, FrameStream,
-    MediaTransport, OwnFocusTransport, OwnMemberClaims, RemoteTrackHandle, SpeakingParticipant,
-    TransportConnection, TransportError,
+    CloseReason, ConnectionContext, ConnectionEvent, ConnectionState, FrameEncryptionState,
+    FrameStream, MediaTransport, OwnFocusTransport, OwnMemberClaims, RemoteTrackHandle,
+    ResolvedConnection, SpeakingParticipant, TransportConnection, TransportError,
 };
 pub use constraints::{
     Dimensions, MediaConstraints, QualityLimit, ResolvedConstraints, StreamDemand, VideoDetail,

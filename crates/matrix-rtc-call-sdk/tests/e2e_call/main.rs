@@ -29,7 +29,8 @@
 //! - [`Scenario`] — the media topology: both on one SFU (`single_focus`),
 //!   each on their own (`two_foci`, MSC4195 multi-SFU), or one peer redialling
 //!   while the other stays (`rejoin`), or the camera published as H.264
-//!   (`h264_video`).
+//!   (`h264_video`), or each on their own homeserver, the two sharing one
+//!   SFU (`shared_sfu`).
 //! - [`MembershipFormat`] — the wire dialect both peers speak: spec-current
 //!   (`msc`) or pre-sticky room state (`room_state`). In `room_state` step 4 is skipped (that
 //!   generation has no slot concept) and membership is
@@ -109,6 +110,14 @@ struct Config {
     /// Second focus (authorisation service of SFU 2), used by the two-foci
     /// scenario: bob publishes here while alice publishes on the first one.
     livekit_service_url_2: String,
+    /// The third homeserver, federated with the first, whose authorisation
+    /// service serves SFU 1 as the first homeserver's does.
+    homeserver_3: String,
+    /// The third homeserver's authorisation service. Another focus whose
+    /// tokens are for the same SFU room and identity as the first one's,
+    /// prior to https://github.com/element-hq/lk-jwt-service/pull/295
+    /// (and after it has been removed again).
+    livekit_service_url_3: String,
     /// The first SFU's WebSocket URL, for a transport naming the SFU alone:
     /// its tokens come from the homeserver's MSC4195 `get_token`, which the
     /// stack's Synapse proxies to the first lk-jwt-service. Must equal that
@@ -133,6 +142,10 @@ impl Config {
                 .unwrap_or_else(|_| "http://localhost:6080".to_owned()),
             livekit_service_url_2: env::var("LIVEKIT_SERVICE_URL_2")
                 .unwrap_or_else(|_| "http://localhost:6081".to_owned()),
+            homeserver_3: env::var("HOMESERVER_URL_3")
+                .unwrap_or_else(|_| "http://localhost:8010".to_owned()),
+            livekit_service_url_3: env::var("LIVEKIT_SERVICE_URL_3")
+                .unwrap_or_else(|_| "http://localhost:6082".to_owned()),
             sfu_url: env::var("LIVEKIT_SFU_URL")
                 .unwrap_or_else(|_| "ws://localhost:7880".to_owned()),
             sfu_url_2: env::var("LIVEKIT_SFU_URL_2")
@@ -146,6 +159,8 @@ impl Config {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sfu {
     First,
+    /// The first SFU again, as a user of the third homeserver.
+    FirstShared,
     Second,
 }
 
@@ -157,9 +172,15 @@ impl Config {
     fn transport(&self, format: MembershipFormat, sfu: Sfu) -> LiveKitTransport {
         match (format, sfu) {
             (MembershipFormat::Msc, Sfu::First) => LiveKitTransport::sfu(self.sfu_url.clone()),
+            (MembershipFormat::Msc, Sfu::FirstShared) => {
+                LiveKitTransport::sfu(self.sfu_url.clone())
+            }
             (MembershipFormat::Msc, Sfu::Second) => LiveKitTransport::sfu(self.sfu_url_2.clone()),
             (MembershipFormat::RoomState, Sfu::First) => {
                 LiveKitTransport::service(self.livekit_service_url.clone())
+            }
+            (MembershipFormat::RoomState, Sfu::FirstShared) => {
+                LiveKitTransport::service(self.livekit_service_url_3.clone())
             }
             (MembershipFormat::RoomState, Sfu::Second) => {
                 LiveKitTransport::service(self.livekit_service_url_2.clone())
@@ -168,10 +189,12 @@ impl Config {
     }
 
     /// The homeserver a publisher on `sfu` lives on: in MSC the one minting
-    /// that SFU's tokens, the first everywhere else.
+    /// that SFU's tokens, the first everywhere else. A publisher sharing the
+    /// first SFU lives on the third in every format.
     fn homeserver_for(&self, format: MembershipFormat, sfu: Sfu) -> &str {
         match (format, sfu) {
             (MembershipFormat::Msc, Sfu::Second) => &self.homeserver_2,
+            (_, Sfu::FirstShared) => &self.homeserver_3,
             _ => &self.homeserver,
         }
     }
@@ -219,7 +242,24 @@ enum Scenario {
     /// bridge's caps (2.5 Mbit/s, 30 fps, simulcast): bob must decrypt and
     /// decode it. Proves a non-default codec survives frame E2EE end to end.
     H264Video,
+    /// Each participant publishes on their own focus, as in `TwoFoci`, but
+    /// the two foci are one SFU that two homeservers share. `alice` is on the
+    /// first and `bob` on the third, whose authorisation service serves SFU 1
+    /// as well. In MSC both publish on the SFU's `url`, each with tokens from
+    /// their own homeserver. In room-state each on their homeserver's JWT
+    /// service. Either way, prior to https://github.com/element-hq/lk-jwt-service/pull/295
+    /// (and after it has been removed again), the two foci's tokens are for one
+    /// SFU room and, for a given participant, one identity. A client that opens a
+    /// connection per focus joins that room twice under its own identity, and
+    /// the SFU closes the first for the second (`DuplicateIdentity`), over
+    /// and over. Tones must flow both ways and both calls must then stay up,
+    /// on a connection the SFU never closes.
+    SharedSfu,
 }
+
+/// How long a `SharedSfu` call is watched after its media is verified. A
+/// client with a connection per focus is evicted within seconds of joining.
+const STEADY_WINDOW: Duration = Duration::from_secs(15);
 
 /// Alice on the first homeserver, bob on `bob_homeserver`.
 async fn credentials(
@@ -529,6 +569,8 @@ e2e_tests! {
     e2e_call_rejoin_room_state => (RejoinSameProcess, RoomState),
     e2e_call_slot_closed_msc => (SlotClosed, Msc),
     e2e_call_h264_video_msc => (H264Video, Msc),
+    e2e_call_shared_sfu_msc => (SharedSfu, Msc),
+    e2e_call_shared_sfu_room_state => (SharedSfu, RoomState),
 }
 
 /// Process-wide one-time setup, safe to call from every test in this binary.
@@ -579,6 +621,7 @@ async fn run(
 ) -> Result<(), Box<dyn Error>> {
     let bob_sfu = match scenario {
         Scenario::TwoFoci => Sfu::Second,
+        Scenario::SharedSfu => Sfu::FirstShared,
         Scenario::SingleFocus
         | Scenario::RejoinSameProcess
         | Scenario::SlotClosed
@@ -636,7 +679,7 @@ async fn run(
     let bob_transport = cfg.transport(compat, bob_sfu);
     // Kept so bob can redial on the same room handle after hanging up.
     let bob_room_again = bob_room.clone();
-    let alice = join_call(
+    let mut alice = join_call(
         &cfg,
         alice,
         alice_room,
@@ -679,6 +722,7 @@ async fn run(
     // scenario's tone.
     let mut _bob_tone = None;
     let mut _alice_video = None;
+    let mut steady_ok = true;
     let (tone_ok, reverse_tone_ok, video_ok, constraints_ok) = match scenario {
         Scenario::SingleFocus | Scenario::RejoinSameProcess | Scenario::SlotClosed => (
             record_and_verify_tone(&mut bob.call, "first-call").await?,
@@ -704,6 +748,16 @@ async fn run(
             _alice_video = Some(publish_pattern(&alice.call, options).await?);
             let video_ok = verify_video_pattern(&bob.call, "bob").await?;
             (tone_ok, true, video_ok, true)
+        }
+        Scenario::SharedSfu => {
+            println!("[bob] publishing 660 Hz tone");
+            _bob_tone = Some(media::publish_tone(&bob.call.session(), 660.0).await?);
+            let bob_hears = record_peer_tone(&bob.call, "bob", 440.0).await?;
+            let alice_hears = record_peer_tone(&alice.call, "alice", 660.0).await?;
+            let alice_steady = stays_connected(&mut alice.call, "alice").await;
+            let bob_steady = stays_connected(&mut bob.call, "bob").await;
+            steady_ok = alice_steady && bob_steady;
+            (bob_hears, alice_hears, true, true)
         }
         Scenario::TwoFoci => {
             println!("[bob] publishing 660 Hz tone");
@@ -840,6 +894,10 @@ async fn run(
         println!("video pattern alice->bob verified:      {video_ok}");
         println!("constraints pause/resume verified:      {constraints_ok}");
     }
+    if scenario == Scenario::SharedSfu {
+        println!("tone bob->alice received + verified:    {reverse_tone_ok}");
+        println!("one connection, never closed by the SFU: {steady_ok}");
+    }
     if scenario == Scenario::H264Video {
         println!("H.264 video pattern alice->bob verified: {video_ok}");
     }
@@ -861,6 +919,7 @@ async fn run(
         && reverse_tone_ok
         && video_ok
         && constraints_ok
+        && steady_ok
         && rejoin_tone_ok
         && rejoin_key_ok
         && slot_closed_ok
@@ -871,6 +930,41 @@ async fn run(
     } else {
         Err("end-to-end test failed (see WARNING lines above)".into())
     }
+}
+
+/// Watches `call` for [`STEADY_WINDOW`]. It must stay connected with nobody
+/// reconnecting or unreachable, and the SFU must never have closed the
+/// connection we joined on — which it does, for a duplicate identity, to a
+/// client holding a second connection to the same SFU room.
+async fn stays_connected(call: &mut LiveKitCall, label: &str) -> bool {
+    use matrix_rtc_call_sdk::ConnectionState;
+
+    let mut steady = true;
+    let deadline = tokio::time::Instant::now() + STEADY_WINDOW;
+    while steady && tokio::time::Instant::now() < deadline {
+        let status = call.status();
+        if !matches!(status, CallStatus::Connected { .. }) {
+            println!("[{label}] WARNING: call is no longer connected: {status:?}");
+            steady = false;
+        }
+        let interruptions = call.engine().interruptions();
+        if interruptions.own_media != ConnectionState::Connected
+            || !interruptions.members_reconnecting.is_empty()
+            || !interruptions.members_unreachable.is_empty()
+        {
+            println!("[{label}] WARNING: media interrupted: {interruptions:?}");
+            steady = false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    while let Ok(event) = call.events().try_recv() {
+        if let RoomEvent::Disconnected { reason } = event {
+            println!("[{label}] WARNING: the SFU closed our connection: {reason:?}");
+            steady = false;
+        }
+    }
+    println!("[{label}] stayed connected for {STEADY_WINDOW:?}: {steady}");
+    steady
 }
 
 /// Alice raises her hand, lowers it, and reacts; bob must see each step on his

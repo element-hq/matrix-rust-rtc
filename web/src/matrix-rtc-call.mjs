@@ -345,7 +345,11 @@ export class MatrixRtcCall {
     room.on(RoomEvent.Reconnected, () => sink.reconnected());
     room.on(RoomEvent.Disconnected, (reason) => {
       this.rooms.delete(connectionKey);
-      sink.closed(String(reason ?? 'disconnected'));
+      // Another connection joined under this identity: the library must not
+      // reconnect this one, or it would evict that one in turn (067 R13).
+      const duplicate =
+        reason !== undefined && reason === this.livekit.DisconnectReason?.DUPLICATE_IDENTITY;
+      sink.closed(String(reason ?? 'disconnected'), duplicate ? 'duplicate_identity' : undefined);
       sink.free?.();
     });
   }

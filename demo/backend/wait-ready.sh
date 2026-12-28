@@ -61,6 +61,9 @@ probe "lk-jwt-service-2" "http://localhost:6081/healthz"
 probe "livekit-2" "http://localhost:7890/"
 probe "synapse2" "http://localhost:8009/health"
 probe_rtc_route "synapse2" "http://localhost:8009"
+probe "lk-jwt-service-3" "http://localhost:6082/healthz"
+probe "synapse3" "http://localhost:8010/health"
+probe_rtc_route "synapse3" "http://localhost:8010"
 
 if [ "$INTEROP" = "1" ]; then
   # -k: the stack's CA is minted at up time, and whether the *host* trusts it

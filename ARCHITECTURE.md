@@ -406,10 +406,19 @@ Membership is always applied as a complete set: a member whose event is absent f
   machine its owner drives with membership snapshots and its inbox's
   messages, answering with member-keyed `PoolEvent`s. Members are grouped by
   their published transports' connection key (LiveKit: the
-  `livekit_service_url`); it connects to every peer focus via
-  `MediaTransport::connect` (exponential backoff on failure), closes
-  connections whose last member left after an idle grace, and reconnects a
-  dead peer-focus connection after tearing down its streams. It reverse-maps
+  `livekit_service_url`); for every peer focus it takes a handle
+  (`MediaTransport::prepare`), asks for its token
+  (`TransportConnection::resolve`) and connects it (`reconnect`), with
+  exponential backoff on failure; it closes connections whose last member
+  left after an idle grace, and reconnects a dead peer-focus connection after
+  tearing down its streams. Two keys whose tokens are for the same SFU URL,
+  room and identity (`ResolvedConnection`) are one connection (spec 067): the
+  check runs between the token and every connect, ours or a peer's, the
+  second key shares the first's connection, our own replaces a peer's only
+  once that one has closed, and a connection the SFU closed for a duplicate
+  identity (`CloseReason::DuplicateIdentity`) is not opened again for the
+  rest of the call (ours: the call ends; a peer's: its members are
+  `Unreachable`). It reverse-maps
   transport identities to `member_id`s, buffers media and keys that arrive
   before their membership, and debounces per-stream `MediaConstraints`
   (re-applied whenever a stream (re)appears or its connection resumes).

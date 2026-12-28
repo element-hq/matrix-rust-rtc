@@ -40,6 +40,15 @@ codegen-units = 1
 debug = "line-tables-only"
 strip = "none"
 
+# The browser's wasm bindings (`web/scripts/build-bindings.sh`), built for size: the page downloads them. "z" with
+# LTO and one codegen unit takes the core's wasm from 2.46 MB (0.87 MB gzipped) at the default release profile to
+# 1.40 MB (0.58 MB). No media goes through the core, so its speed is not the page's frame rate.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

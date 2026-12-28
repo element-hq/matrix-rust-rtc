@@ -14,6 +14,7 @@ volumes:
   # volumes comment for why this must not be a bind mount.
   synapse-data:
   synapse2-data:
+  synapse3-data:
 
 services:
   # One-shot, idempotent: mints the self-signed cert Synapse's federation
@@ -28,7 +29,7 @@ services:
     command:
       - -c
       - |
-        for name in synapse synapse2; do
+        for name in synapse synapse2 synapse3; do
           [ -f /certs/$$name.key ] || openssl req -x509 -newkey rsa:2048 -nodes \
             -keyout /certs/$$name.key -out /certs/$$name.crt -days 3650 \
             -subj "/CN=$$name" -addext "subjectAltName=DNS:$$name" || exit 1
@@ -101,8 +102,9 @@ services:
       LIVEKIT_KEY: devkey
       LIVEKIT_SECRET: secret
       # Legacy endpoints only: the application-service path checks room
-      # membership through the homeserver instead.
-      LIVEKIT_FULL_ACCESS_HOMESERVERS: synapse
+      # membership through the homeserver instead. synapse3's users come here
+      # in the room-state shared-SFU run.
+      LIVEKIT_FULL_ACCESS_HOMESERVERS: "synapse,synapse3"
       LIVEKIT_AS_REGISTRATION_FILE: /etc/lk-jwt-service/appservice.yaml
       LIVEKIT_HS_SERVER_NAME: synapse
       # `synapse` publishes no .well-known, so say where its C-S API is.
@@ -145,6 +147,7 @@ services:
       - "7881:7881/tcp" # ICE over TCP (fallback when UDP is blocked)
       - "50100-50200:50100-50200/udp" # WebRTC media (keep the range small: one iptables entry per port)
       - "6080:6080/tcp" # auth-service
+      - "6082:6082/tcp" # auth-service3
 
   livekit:
     image: livekit/livekit-server:v1.10.1
@@ -249,6 +252,70 @@ services:
       - ./livekit/livekit2.yaml:/etc/livekit.yaml:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:7890/"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  # ---- Third homeserver, sharing the first SFU -----------------------------
+  # synapse3's authorisation service, auth-service3, mints tokens for the
+  # *first* SFU, as auth-service does for synapse. Prior to https://github.com/element-hq/lk-jwt-service/pull/295
+  # (and after it has been removed again), a synapse user and a synapse3
+  # user in one call publish on two foci whose tokens are for the same SFU
+  # room and identity, which the shared-SFU e2e runs need.
+  synapse3:
+    image: ghcr.io/element-hq/synapse:v1.161.0
+    environment:
+      SYNAPSE_CONFIG_PATH: /cfg/homeserver.yaml
+      UID: "0"
+      GID: "0"
+    volumes:
+      - ./synapse/homeserver3.yaml:/cfg/homeserver.yaml:ro
+      - ./synapse/log.config:/cfg/log.config:ro
+      - ./synapse/lk-jwt-appservice3.yaml:/cfg/lk-jwt-appservice3.yaml:ro
+      # A named volume, as synapse's.
+      - synapse3-data:/data
+      - ./data/tls:/data/tls:ro
+    ports:
+      - "8010:8008"
+    depends_on:
+      init-certs:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fSs", "http://localhost:8008/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # As auth-service, for synapse3 and, again, the first SFU. It shares
+  # sfu-net with auth-service on its own port. The legacy endpoints serve
+  # both homeservers' users, as the room-state shared-SFU run needs.
+  auth-service3:
+    image: ghcr.io/element-hq/lk-jwt-service:sha-0c75df2
+    network_mode: "service:sfu-net"
+    environment:
+      LIVEKIT_JWT_BIND: ":6082"
+      LIVEKIT_URL: "${LIVEKIT_WS_URL:-ws://localhost:7880}"
+      LIVEKIT_KEY: devkey
+      LIVEKIT_SECRET: secret
+      LIVEKIT_FULL_ACCESS_HOMESERVERS: "synapse,synapse3"
+      LIVEKIT_AS_REGISTRATION_FILE: /etc/lk-jwt-service/appservice.yaml
+      LIVEKIT_HS_SERVER_NAME: synapse3
+      LIVEKIT_CS_API_URL_OVERRIDES: "synapse3=http://synapse3:8008"
+      LIVEKIT_INSECURE_SKIP_VERIFY_TLS: YES_I_KNOW_WHAT_I_AM_DOING
+      LIVEKIT_LOG_LEVEL: debug
+    volumes:
+      - ./synapse/lk-jwt-appservice3.yaml:/etc/lk-jwt-service/appservice.yaml:ro
+    depends_on:
+      synapse:
+        condition: service_healthy
+      synapse3:
+        condition: service_healthy
+      livekit:
+        condition: service_healthy
+    # As auth-service: the image's check, polled faster than its default.
+    healthcheck:
+      test: ["CMD", "/lk-jwt-service-healthcheck"]
       interval: 3s
       timeout: 5s
       retries: 20

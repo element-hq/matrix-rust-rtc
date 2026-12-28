@@ -16,6 +16,12 @@
     "./call": "./src/matrix-rtc-call.mjs",
     "./matrix-js-sdk-host": "./src/matrix-js-sdk-host.mjs"
   },
+  "files": [
+    "pkg/browser",
+    "pkg/node",
+    "src",
+    "README.md"
+  ],
   "devDependencies": {
     "typescript": "^7.0.2",
     "vite": "^7.3.7",
