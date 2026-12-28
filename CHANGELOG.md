@@ -36,6 +36,10 @@ log only.
 - Our OpenID token is only sent to an `https` LiveKit JWT service, or an `http` one on localhost: a peer advertising any other `livekit_service_url` is refused.
 - Dependencies are updated past 18 RustSec advisories, among them four in rustls and three in vodozemac, with matrix-rust-sdk moved to `matrix-sdk-ffi/20261117`.
 
+### Changed
+
+- Native media moves from LiveKit 0.9.7 to 0.15.0, with FlexFEC, which it now enables by default, left off.
+
 ## v0.6.1 - 2026-12-01
 
 v0.6.0 was skipped: Maven Central refused it over the organisation's monthly quota.

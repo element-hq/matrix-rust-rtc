@@ -36,9 +36,8 @@ pub type MediaKeyBridge = MediaKeyHandler;
 /// The native frame cryptor's key ring: every MSC4143 key index, 0 to 255
 /// (spec 038 R38).
 ///
-/// With `livekit` 0.9.7 a ring of 256 stores and returns index 255. An index
-/// past the ring is not an error there: `set_key` reports success and
-/// `get_key` returns nothing, so [`FrameKeyRing::ring_size`] still guards it.
+/// This is also the largest ring `livekit` allows: it clamps a larger one, and
+/// `set_key` returns `false` for an index past the ring.
 pub const NATIVE_KEY_RING_MAX: i32 = 256;
 
 /// [`KeyProviderOptions`] for MSC4195 per-participant mode.
@@ -275,5 +274,11 @@ mod tests {
         );
         // Spec 038 R11: a room whose encryption is off connects in the clear.
         assert!(crate::room_options(None, true).encryption.is_none());
+    }
+
+    #[test]
+    fn room_options_leave_flex_fec_off() {
+        assert!(!crate::room_options(Some(msc4195_key_provider()), true).flex_fec);
+        assert!(!crate::room_options(None, true).flex_fec);
     }
 }
