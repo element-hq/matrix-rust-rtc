@@ -489,37 +489,24 @@ impl LiveKitTransportConnection {
         // subscription and set the `disabled` flag server-side — no data,
         // instant resume.
         let active = matches!(resolved.demand, StreamDemand::Active);
+        // Always through the publication: the `disabled` flag every settings
+        // message carries follows `set_enabled` alone, not the track's own
+        // `enable`/`disable`. livekit sends a publication's settings in order,
+        // each with the latest state, so the size may follow as a second call.
+        publication.set_enabled(active);
         if !matches!(kind, MediaStreamKind::Camera | MediaStreamKind::ScreenShare) {
-            publication.set_enabled(active);
             return;
         }
 
-        // ONE `UpdateTrackSettings` per change. Every livekit setter spawns
-        // its own task sending a full-replacement message, and nothing orders
-        // two of them: `set_enabled` carries the size last asked for,
-        // `set_video_quality` none at all, so resuming with a quality could
-        // land as the stale size and pin the stream to an old layer. Instead
-        // the pause flag is flipped locally (`enable`/`disable` send nothing)
-        // and a single `update_video_dimensions` sends `{disabled, width,
-        // height}` as they stand. A quality becomes a size of the publisher's
-        // full one.
+        // A quality becomes a size of the publisher's full one.
         let source = self.source_size(publication);
         match requested_size(resolved.detail, source) {
             Some((width, height)) => {
-                if let Some(track) = publication.track() {
-                    if active {
-                        track.enable();
-                    } else {
-                        track.disable();
-                    }
-                }
                 publication.update_video_dimensions(TrackDimension(width, height));
             }
             None => {
-                publication.set_enabled(active);
-                // Only when the publisher's size is unknown. `set_video_quality`
-                // sends zeroed dimensions and `disabled: false`, so it must
-                // never follow a pause. A no-op on a non-simulcast track.
+                // Only when the publisher's size is unknown. A no-op on a
+                // non-simulcast track.
                 if let (VideoDetail::Quality(limit), true) = (resolved.detail, active) {
                     publication.set_video_quality(match limit {
                         QualityLimit::Low => LkVideoQuality::Low,

@@ -98,7 +98,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # (`rustls-platform-verifier`) plumbed through livekit-net, which calls
 # `connect_async` without a connector and so cannot accept one today — an
 # upstream change, not a local knob.
-livekit = { version = "0.9.7", features = [
+livekit = { version = "0.15.0", features = [
     "rustls-tls-native-roots",
     "rustls-tls-webpki-roots",
 ] }

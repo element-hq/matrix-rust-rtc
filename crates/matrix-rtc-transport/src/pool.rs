@@ -137,6 +137,9 @@ struct PooledTrack {
     /// under two (spec 049 R4), and only that one's removal removes it.
     identity: String,
     track: Arc<dyn RemoteTrackHandle>,
+    /// Kept with the track because the transport reports a mute once, which
+    /// may be while no membership maps to `identity`.
+    muted: bool,
 }
 
 /// Tracks whose transport identity has no membership yet, buffered per
@@ -1110,13 +1113,19 @@ impl MediaPool {
 
     // ---- streams ------------------------------------------------------
 
-    fn add_track(&mut self, member_id: &str, kind: MediaStreamKind, pooled: PooledTrack) {
+    fn add_track(&mut self, member_id: &str, kind: MediaStreamKind, mut pooled: PooledTrack) {
         let track = pooled.track.clone();
-        let previous = self
-            .tracks
-            .lock()
-            .expect("track map mutex poisoned")
-            .insert((member_id.to_owned(), kind), pooled);
+        let muted = pooled.muted;
+        let key = (member_id.to_owned(), kind);
+        let previous = {
+            let mut tracks = self.tracks.lock().expect("track map mutex poisoned");
+            if let Some(previous) = tracks.get(&key)
+                && Arc::ptr_eq(&previous.track, &track)
+            {
+                pooled.muted = previous.muted;
+            }
+            tracks.insert(key, pooled)
+        };
         match previous {
             // The same track announced again: nothing new to read.
             Some(previous) if Arc::ptr_eq(&previous.track, &track) => return,
@@ -1134,6 +1143,13 @@ impl MediaPool {
             member_id: member_id.to_owned(),
             kind,
         });
+        if muted {
+            self.out.push(PoolEvent::StreamMuted {
+                member_id: member_id.to_owned(),
+                kind,
+                muted,
+            });
+        }
         // A fresh subscription starts with server-default settings; push the
         // stored constraints at it immediately (no debounce — nothing to
         // coalesce with).
@@ -1869,6 +1885,7 @@ impl MediaPool {
                     connection_key: connection_key.to_owned(),
                     identity: identity.clone(),
                     track,
+                    muted: false,
                 };
                 match self.identity_map.get(&identity).cloned() {
                     Some(member_id) => self.add_track(&member_id, kind, pooled),
@@ -1897,8 +1914,12 @@ impl MediaPool {
                     }
                 }
             }
-            ConnectionEvent::TrackMuted { identity, kind } => self.muted(&identity, kind, true),
-            ConnectionEvent::TrackUnmuted { identity, kind } => self.muted(&identity, kind, false),
+            ConnectionEvent::TrackMuted { identity, kind } => {
+                self.muted(connection_key, &identity, kind, true)
+            }
+            ConnectionEvent::TrackUnmuted { identity, kind } => {
+                self.muted(connection_key, &identity, kind, false)
+            }
             ConnectionEvent::ActiveSpeakers { speakers } => {
                 let speakers = speakers
                     .into_iter()
@@ -2567,8 +2588,24 @@ impl MediaPool {
         })
     }
 
-    fn muted(&mut self, identity: &str, kind: MediaStreamKind, muted: bool) {
+    fn muted(&mut self, connection_key: &str, identity: &str, kind: MediaStreamKind, muted: bool) {
+        if let Some(pending) = self.pending_tracks.get_mut(identity) {
+            for (pending_kind, pooled) in pending {
+                if *pending_kind == kind && pooled.connection_key == connection_key {
+                    pooled.muted = muted;
+                }
+            }
+        }
         if let Some(member_id) = self.identity_map.get(identity) {
+            let key = (member_id.clone(), kind);
+            let mut tracks = self.tracks.lock().expect("track map mutex poisoned");
+            if let Some(pooled) = tracks.get_mut(&key)
+                && pooled.connection_key == connection_key
+                && pooled.identity == identity
+            {
+                pooled.muted = muted;
+            }
+            drop(tracks);
             self.out.push(PoolEvent::StreamMuted {
                 member_id: member_id.clone(),
                 kind,

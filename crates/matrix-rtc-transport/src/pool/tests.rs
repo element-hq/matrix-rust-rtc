@@ -523,6 +523,48 @@ async fn a_departure_forgets_its_buffers_and_tracks() {
     assert!(fx.pool.key_imported("id-bob".into(), 3).is_empty());
 }
 
+/// The transport reports a mute once, so one that comes while no membership
+/// maps to the track must still be there when one does: before the first, and
+/// between a membership that lapsed and its return.
+#[tokio::test]
+async fn a_mute_reported_without_a_membership_is_told_once_there_is_one() {
+    let mut fx = Fixture::new();
+    let own = fx.adopt();
+    let kind = MediaStreamKind::Microphone;
+    let identity = || "id-bob".to_owned();
+    let is_muted = |events: &[PoolEvent]| {
+        events.iter().rev().find_map(|event| match event {
+            PoolEvent::StreamMuted { muted, .. } => Some(*muted),
+            PoolEvent::StreamAdded { .. } => Some(false),
+            _ => None,
+        })
+    };
+
+    own.send(track_added("id-bob", kind)).unwrap();
+    own.send(ConnectionEvent::TrackMuted {
+        identity: identity(),
+        kind,
+    })
+    .unwrap();
+    fx.drain().await;
+    let events = fx.pool.apply_snapshot(&[member_on("bob", OWN_FOCUS)]);
+    assert_eq!(is_muted(&events), Some(true), "muted before they mapped");
+
+    fx.pool.apply_snapshot(&[]);
+    let events = fx.pool.apply_snapshot(&[member_on("bob", OWN_FOCUS)]);
+    assert_eq!(is_muted(&events), Some(true), "still muted on their return");
+
+    fx.pool.apply_snapshot(&[]);
+    own.send(ConnectionEvent::TrackUnmuted {
+        identity: identity(),
+        kind,
+    })
+    .unwrap();
+    fx.drain().await;
+    let events = fx.pool.apply_snapshot(&[member_on("bob", OWN_FOCUS)]);
+    assert_eq!(is_muted(&events), Some(false), "unmuted while away");
+}
+
 #[tokio::test]
 async fn transport_events_are_reported_per_member() {
     let mut fx = Fixture::new();
