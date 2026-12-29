@@ -36,9 +36,12 @@ pub struct LiveKitSession {
 
 impl LiveKitSession {
     /// Connect to the SFU using a previously obtained [`SfuToken`], with
-    /// default [`RoomOptions`] (auto-subscribe, no local publication).
+    /// default [`RoomOptions`] (auto-subscribe, no local publication) but
+    /// FlexFEC off, as on every connection of this crate.
     pub async fn connect(token: &SfuToken) -> Result<LiveKitConnection, Error> {
-        Self::connect_with_options(token, RoomOptions::default()).await
+        let mut options = RoomOptions::default();
+        options.flex_fec = false;
+        Self::connect_with_options(token, options).await
     }
 
     /// Connect to the SFU with caller-provided [`RoomOptions`].

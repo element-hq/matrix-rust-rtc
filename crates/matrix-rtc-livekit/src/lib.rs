@@ -197,6 +197,8 @@ pub(crate) fn room_options(
     // default: in single-PC mode, remote video arriving on the connection we
     // also publish on decodes but never reaches its track's sink (black tiles).
     options.single_peer_connection = false;
+    // On by default in livekit; kept off until measured under packet loss.
+    options.flex_fec = false;
     options
 }
 
