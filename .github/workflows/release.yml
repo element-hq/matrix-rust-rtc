@@ -4,7 +4,7 @@
 # Please see LICENSE in the repository root for full details.
 
 # Cuts a release of the mobile artifacts (media variant): the Android AAR to
-# GitHub Packages (and Maven Central when its secrets are set) and the iOS
+# GitHub Packages (and Maven Central when asked to) and the iOS
 # xcframework as a Swift package, both attached to a GitHub Release tagged
 # v<version>. See RELEASING.md for the procedure around it.
 # Dispatched by hand, not on tag push: the tag is created here, after every
@@ -27,6 +27,11 @@ on:
         required: true
         type: boolean
         default: true
+      maven_central:
+        description: 'Also publish the AAR to Maven Central (about 30 MB of the monthly quota)'
+        required: true
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -49,6 +54,17 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      # Asked for but not possible: fail before the builds, not after them.
+      - name: Maven Central is configured
+        if: ${{ inputs.maven_central }}
+        env:
+          CONFIGURED: ${{ secrets.MAVEN_CENTRAL_USERNAME != '' && secrets.MAVEN_CENTRAL_PASSWORD != '' && secrets.SIGNING_KEY != '' }}
+        run: |
+          if [ "$CONFIGURED" != "true" ]; then
+            echo "::error::maven_central is checked but the MAVEN_CENTRAL_* or SIGNING_KEY secrets are not set"
+            exit 1
+          fi
 
       - name: Version matches Cargo.toml
         env:
@@ -219,9 +235,6 @@ jobs:
       packages: write   # GitHub Packages (Maven)
     env:
       VERSION: ${{ inputs.version }}
-      # `secrets` is not allowed in a step's `if`, so the presence check is
-      # evaluated here and the step tests the resulting env value.
-      MAVEN_CENTRAL_CONFIGURED: ${{ secrets.MAVEN_CENTRAL_USERNAME != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -298,10 +311,6 @@ jobs:
           rm dist/MatrixRtcFFI.xcframework.zip.sha256
           git diff --stat
 
-      - name: Checksums
-        run: |
-          (cd dist && sha256sum *.aar *.zip > SHA256SUMS && cat SHA256SUMS)
-
       # Always exercised, even on a dry run: it fails on a POM or signing
       # misconfiguration before anything reaches a remote repository.
       - name: Publish to the local Maven repository (POM check)
@@ -310,6 +319,18 @@ jobs:
           ./gradlew :matrixrtc:publishReleasePublicationToMavenLocal \
             -PmatrixRtcMedia=true -PmatrixRtcVersion="$VERSION"
           find ~/.m2/repository -path '*matrix-rtc-android*' -name '*.pom' -exec cat {} \;
+
+      # What lets Gradle resolve the GitHub Release as an Ivy repository, and
+      # publish-maven-central.yml put this very build on Central later.
+      - name: Collect the Maven metadata
+        run: |
+          published="$HOME/.m2/repository/io/element/android/matrix-rtc-android/$VERSION/matrix-rtc-android-$VERSION"
+          cmp "$published.aar" "dist/matrix-rtc-android-$VERSION.aar"
+          cp "$published.pom" "$published.module" "$published-sources.jar" "$published-javadoc.jar" dist/
+
+      - name: Checksums
+        run: |
+          (cd dist && sha256sum *.aar *.pom *.module *.jar *.zip > SHA256SUMS && cat SHA256SUMS)
 
       - name: Upload release bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -337,6 +358,10 @@ jobs:
           body_path: dist/release-notes.md
           files: |
             dist/matrix-rtc-android-${{ inputs.version }}.aar
+            dist/matrix-rtc-android-${{ inputs.version }}.pom
+            dist/matrix-rtc-android-${{ inputs.version }}.module
+            dist/matrix-rtc-android-${{ inputs.version }}-sources.jar
+            dist/matrix-rtc-android-${{ inputs.version }}-javadoc.jar
             dist/matrix-rtc-android-${{ inputs.version }}-debuginfo.zip
             dist/MatrixRtcFFI.xcframework.zip
             dist/SHA256SUMS
@@ -352,7 +377,7 @@ jobs:
             -PmatrixRtcMedia=true -PmatrixRtcVersion="$VERSION"
 
       - name: Publish to Maven Central
-        if: ${{ !inputs.dry_run && env.MAVEN_CENTRAL_CONFIGURED == 'true' }}
+        if: ${{ !inputs.dry_run && inputs.maven_central }}
         working-directory: mobile/android
         env:
           MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}

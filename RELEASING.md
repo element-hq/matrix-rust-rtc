@@ -5,8 +5,9 @@ platforms, from this repository:
 
 | Platform | Artifact | Where |
 | --- | --- | --- |
-| Android | `matrix-rtc-android-<version>.aar` | GitHub Packages Maven repository (always) and Maven Central (when configured); also attached to the GitHub Release |
+| Android | `matrix-rtc-android-<version>.aar` | GitHub Packages Maven repository (always) and Maven Central (only when `maven_central` is checked); also attached to the GitHub Release |
 | iOS | `MatrixRtcFFI.xcframework.zip` | Attached to the GitHub Release; the root `Package.swift` points at it and `Sources/MatrixRtc` holds the matching generated Swift |
+| Android | `.pom`, `.module`, `-sources.jar`, `-javadoc.jar` | GitHub Release, so that Gradle resolves it as an Ivy repository: the asset names are part of the contract |
 | Both | `matrix-rtc-android-<version>-debuginfo.zip`, `SHA256SUMS` | GitHub Release |
 
 The slim (signalling-only) variant is a development build and is not released.
@@ -35,7 +36,11 @@ the root `Cargo.toml`. Tags are `v<version>`. The Gradle module and
    carries the zip's checksum. The POM printed by the "local Maven" step is
    what consumers will resolve.
 
-3. **Release.** Run the workflow again with `dry_run` **unchecked**. It
+3. **Release.** Run the workflow again with `dry_run` **unchecked**. Check
+   `maven_central` only if this version must be on Maven Central: each release
+   takes about 30 MB of a monthly quota (80 MB in December 2026) shared by the
+   whole organization, see the
+   [Usage Center](https://central.sonatype.com/publishing/usage). The workflow
    publishes the AAR, commits `Package.swift` + `Sources/MatrixRtc` as
    `Release v<version>` on the release branch, tags that commit, pushes both,
    and creates the GitHub Release with the assets.
@@ -50,6 +55,19 @@ the root `Cargo.toml`. Tags are `v<version>`. The Gradle module and
    release") and, for a breaking release, point integrators at the CHANGELOG's
    *Breaking* section.
 
+## Publishing to Maven Central afterwards
+
+A version released without `maven_central` can be put on Central later, for
+instance when an F-Droid build needs it: Actions → *Publish to Maven Central*
+with the version. It signs and uploads the assets of the GitHub Release, checked
+against `SHA256SUMS`, so Central gets the same bytes. Releases up to 0.6.1 lack
+the assets it needs.
+
+By default the deployment waits on the
+[Portal](https://central.sonatype.com/publishing/deployments) for a manual
+*Publish* (or *Drop*); check `automatic` to skip that. A version on Central can
+never be replaced or removed.
+
 ## Configuration
 
 Repository secrets read by the workflow:
@@ -57,7 +75,7 @@ Repository secrets read by the workflow:
 | Secret | Needed for | Notes |
 | --- | --- | --- |
 | (none) | GitHub Packages, GitHub Release | Uses the workflow's `GITHUB_TOKEN` |
-| `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD` | Maven Central | A Central Portal user token; the namespace (`matrixRtcGroup`, default `io.element.android`) must be verified on the Portal. Skipped when unset. |
+| `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD` | Maven Central | A Central Portal user token; the namespace (`matrixRtcGroup`, default `io.element.android`) must be verified on the Portal. Only used when publishing to Central; a release with `maven_central` checked fails early if unset. |
 | `SIGNING_KEY_ID`, `SIGNING_KEY`, `SIGNING_PASSWORD` | Maven Central | ASCII-armoured private key (`gpg --armor --export-secret-keys <id>`), its short id and passphrase. Central rejects unsigned artifacts. |
 
 The Maven group is a Gradle property so the artifact can move namespaces
@@ -66,7 +84,7 @@ invocations in `.github/workflows/release.yml`, or change the default in
 `mobile/android/matrixrtc/build.gradle`).
 
 Consumers of GitHub Packages need a token with `read:packages`; Maven Central
-needs none. That is the reason to complete the Central setup.
+needs none, but only has the versions released with `maven_central` checked.
 
 ## Hotfixes
 

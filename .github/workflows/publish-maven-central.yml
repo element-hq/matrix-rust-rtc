@@ -1,0 +1,92 @@
+# Copyright 2026 Element Creations Ltd.
+#
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
+# Please see LICENSE in the repository root for full details.
+
+# Puts an already released Android AAR on Maven Central, for a release that was
+# cut without `maven_central`. Uploads the assets of its GitHub Release, never a
+# rebuild. See RELEASING.md, "Publishing to Maven Central afterwards".
+
+name: Publish to Maven Central
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Released version to publish, e.g. 0.7.0'
+        required: true
+        type: string
+      automatic:
+        description: 'Publish as soon as Central validates it. Unchecked: wait for a manual Publish on the Portal'
+        required: true
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish-maven-central
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish v${{ inputs.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build the bundle from the released files
+        env:
+          SIGNING_KEY_ID: ${{ secrets.SIGNING_KEY_ID }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: ./scripts/maven-central-bundle.sh "$VERSION" "$RUNNER_TEMP/bundle.zip"
+
+      - name: Upload to the Central Portal
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          PUBLISHING_TYPE: ${{ inputs.automatic && 'AUTOMATIC' || 'USER_MANAGED' }}
+          DONE_STATE: ${{ inputs.automatic && 'PUBLISHED' || 'VALIDATED' }}
+        run: |
+          api=https://central.sonatype.com/api/v1/publisher
+          token="$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)"
+          echo "::add-mask::$token"
+          printf 'header = "Authorization: Bearer %s"\n' "$token" > "$RUNNER_TEMP/curlrc"
+
+          # No retry: a second upload would be a second deployment.
+          id="$(curl -sS --fail-with-body --config "$RUNNER_TEMP/curlrc" \
+            --form "bundle=@$RUNNER_TEMP/bundle.zip;type=application/octet-stream" \
+            "$api/upload?name=matrix-rtc-android-$VERSION&publishingType=$PUBLISHING_TYPE")" \
+            || { echo "::error::Upload refused: $id"; exit 1; }
+          echo "Deployment $id"
+
+          for _ in $(seq 90); do
+            sleep 20
+            status="$(curl -sS --fail-with-body --retry 3 --config "$RUNNER_TEMP/curlrc" \
+              --request POST "$api/status?id=$id")" || { echo "$status"; continue; }
+            state="$(jq -r .deploymentState <<<"$status")"
+            echo "$state"
+            case "$state" in
+              "$DONE_STATE"|PUBLISHED)
+                echo "v$VERSION is $state: https://central.sonatype.com/publishing/deployments" >> "$GITHUB_STEP_SUMMARY"
+                exit 0 ;;
+              FAILED)
+                jq . <<<"$status"
+                echo "::error::Central rejected deployment $id"
+                exit 1 ;;
+            esac
+          done
+          echo "::error::Deployment $id is still $state: follow it on https://central.sonatype.com/publishing/deployments, do not upload again"
+          exit 1
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/curlrc"

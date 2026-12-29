@@ -49,13 +49,49 @@ build below is for development). How they are produced is in
 ### Android
 
 The AAR is a Maven artifact, `io.element.android:matrix-rtc-android`.
-It is published to the repository's GitHub Packages Maven repository on every
-release, and to Maven Central once that is configured (then the extra
-repository block below is unnecessary).
+Every release is on GitHub, but only
+[some versions](https://central.sonatype.com/artifact/io.element.android/matrix-rtc-android/versions)
+are on Maven Central. For those, `mavenCentral()` is enough; an F-Droid build
+should stick to them, as F-Droid only accepts trusted repositories.
 
 ```kotlin
-// settings.gradle.kts — only needed while consuming from GitHub Packages,
-// which requires a GitHub token with read:packages.
+// build.gradle.kts of the app or module
+dependencies {
+    implementation("io.element.android:matrix-rtc-android:<version>")
+}
+```
+
+**Other versions, from the GitHub Release.** Gradle reads the release assets as
+an Ivy repository, without a token. After 0.6.1 they include the Gradle module
+metadata, so dependencies resolve as they do from Central, also when the AAR is
+itself a dependency of a library such as `element-call`:
+
+```kotlin
+// settings.gradle.kts
+dependencyResolutionManagement {
+    repositories {
+        ivy {
+            url = uri("https://github.com/element-hq/matrix-rust-rtc/releases/download")
+            patternLayout { artifact("v[revision]/[artifact]-[revision](-[classifier])(.[ext])") }
+            metadataSources { gradleMetadata() }
+            content { includeModule("io.element.android", "matrix-rtc-android") }
+        }
+        google()
+        mavenCentral()
+    }
+}
+```
+
+Releases up to 0.6.1 only carry the AAR: use `metadataSources { artifact() }`,
+depend on `io.element.android:matrix-rtc-android:<version>@aar`, and declare the
+dependencies of its POM yourself (`net.java.dev.jna:jna:5.19.1@aar`,
+`kotlinx-coroutines-core`, `androidx.annotation`).
+
+**Or from GitHub Packages**, which has every release but needs a GitHub token
+with `read:packages`, even to read:
+
+```kotlin
+// settings.gradle.kts
 dependencyResolutionManagement {
     repositories {
         maven {
@@ -66,11 +102,6 @@ dependencyResolutionManagement {
             }
         }
     }
-}
-
-// build.gradle.kts of the app or module
-dependencies {
-    implementation("io.element.android:matrix-rtc-android:<version>")
 }
 ```
 
