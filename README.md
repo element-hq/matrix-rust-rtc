@@ -213,7 +213,7 @@ Tagged releases (`v*`) ship the media variant for both platforms; see
 integration notes.
 
 ```kotlin
-// Android — Gradle (GitHub Packages Maven repository, or Maven Central once enabled)
+// Android — Gradle (some versions on Maven Central, all on GitHub: see mobile/PACKAGING.md)
 implementation("io.element.android:matrix-rtc-android:<version>")
 ```
 
