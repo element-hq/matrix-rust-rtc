@@ -6082,4 +6082,6 @@ mod tests {
             assert_eq!(record(&fx).own_media, ConnectionState::Connected);
         }
     }
+
+    mod detail_window;
 }
