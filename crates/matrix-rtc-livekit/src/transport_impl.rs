@@ -581,6 +581,31 @@ impl LiveKitTransportConnection {
         }
     }
 
+    /// Asks again for every wanted track we subscribed to and do not have.
+    ///
+    /// On a full reconnect livekit announces the peers' tracks while its closed
+    /// session is still the current one, so the request made on `TrackPublished`
+    /// goes to that session and is lost. The publication counts as desired from
+    /// then on, so [`Self::subscribe_wanted`] passes it over.
+    fn resend_lost_subscriptions(&self, session: &LiveKitSession) {
+        for (identity, participant) in session.room().remote_participants() {
+            for publication in participant.track_publications().into_values() {
+                let kind = stream_kind(publication.source(), publication.kind());
+                if publication.is_desired()
+                    && publication.track().is_none()
+                    && self.wants_stream(identity.as_str(), kind)
+                {
+                    log::debug!(
+                        "subscribing again to {identity}'s {:?} on {}",
+                        publication.source(),
+                        self.connection_key
+                    );
+                    publication.set_subscribed(true);
+                }
+            }
+        }
+    }
+
     /// Re-assert the current index on our senders, for a track published after a
     /// rotation: its cryptor is new, and new cryptors start at index 0.
     fn reassert_local_key_index(&self) {
@@ -1352,6 +1377,9 @@ async fn translate_room_events(
                 // no key for index 0 and saw none of our media. After a resume,
                 // which keeps the cryptors, this changes nothing.
                 owner.reassert_local_key_index();
+                if let Some(session) = session.upgrade() {
+                    owner.resend_lost_subscriptions(&session);
+                }
                 Some(ConnectionEvent::Reconnected)
             }
             RoomEvent::Disconnected { reason } => Some(ConnectionEvent::Closed {

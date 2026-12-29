@@ -64,6 +64,12 @@ fn e2e_resilience_ends_when_every_sfu_is_down() {
     run_to_completion(DEADLINE, every_sfu_down);
 }
 
+#[test]
+#[ignore = "requires the demo/backend docker stack (make backend-up)"]
+fn e2e_resilience_hears_the_peer_after_a_full_reconnect() {
+    run_to_completion(DEADLINE, full_reconnect);
+}
+
 /// `docker compose` on the demo stack, blocking.
 fn compose(args: &[&str]) -> Result<(), Box<dyn Error + Send + Sync>> {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/backend/docker-compose.yml");
@@ -446,6 +452,47 @@ async fn own_sfu_back_in_time(cfg: Config) -> Result<(), Box<dyn Error>> {
         ("bob still receives no video after the restart", no_video),
         ("same member id", alice.call.membership_id() == member),
         ("the call never ended", !ended(&alice.call)),
+    ];
+    leave([alice, bob]).await;
+    verdict(&checks)
+}
+
+/// LiveKit restarts bob's room by itself, on a new session behind the same
+/// `Room` (#101): bob is subscribed to alice's microphone again and hears her.
+async fn full_reconnect(cfg: Config) -> Result<(), Box<dyn Error>> {
+    let (alice, bob) = two_in_a_call(&cfg, Sfu::First, Sfu::First, false).await?;
+    let _tone = publish_tone(&alice.call, 440.0).await?;
+    let before = record_peer_tone(&bob.call, "bob", 440.0).await?;
+
+    let session = bob.call.session();
+    // Watched from before the restart, which may be over in under a second.
+    let (reconnected, simulated) = tokio::join!(
+        async {
+            until_interruptions(&bob.call, Duration::from_secs(20), |record| {
+                record.own_media == ConnectionState::Reconnecting
+            })
+            .await
+                && until_interruptions(&bob.call, Duration::from_secs(30), |record| {
+                    record.own_media == ConnectionState::Connected
+                })
+                .await
+        },
+        session
+            .room()
+            .simulate_scenario(livekit::SimulateScenario::FullReconnect),
+    );
+    simulated?;
+    let same_room = Arc::ptr_eq(&session, &bob.call.session());
+    let after = record_peer_tone(&bob.call, "bob-after-full-reconnect", 440.0).await?;
+    let checks = [
+        ("tone alice->bob before the reconnect", before),
+        ("bob's media reconnected", reconnected),
+        ("LiveKit restarted the room itself", same_room),
+        ("tone alice->bob after the reconnect", after),
+        (
+            "neither call ended",
+            !ended(&alice.call) && !ended(&bob.call),
+        ),
     ];
     leave([alice, bob]).await;
     verdict(&checks)

@@ -40,7 +40,8 @@ our SFU stopped and started inside the 60 s budget (reconnected, same member
 id), our SFU stopped for good with bob's up and `sfu_fallback` on (our media
 moves to bob's SFU and bob hears it again), and both SFUs stopped (no fallback;
 the call ends with `Budget`). They put the stack back however they end, and must
-run one at a time:
+run one at a time. One more leaves the containers alone: LiveKit is made to do a
+full reconnect under bob, who must hear alice again (#101).
 
 ```sh
 cargo test -p matrix-rtc-call-sdk --features matrix-sdk,testing \
