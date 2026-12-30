@@ -18,7 +18,8 @@
 //! - connecting to the SFU with per-participant GCM frame E2EE ([`session`],
 //!   [`connect_e2ee`]);
 //! - bridging `matrix-rtc-core`'s media keys into LiveKit frame encryption
-//!   ([`keys`]).
+//!   ([`keys`]);
+//! - the network clients and TLS configuration of both ([`net`]).
 //!
 //! It implements `matrix-rtc-transport`'s contract
 //! ([`LiveKitMediaTransport`]) and knows no call: the call's roster, attaching
@@ -39,6 +40,7 @@ pub mod keys;
 // (the recording-bot use case); the synthetic-tone generator and frequency
 // detector inside are test utilities gated on `cfg(test)`/the `testing` feature.
 pub mod media;
+pub mod net;
 pub mod session;
 pub mod token;
 pub mod transport_impl;

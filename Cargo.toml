@@ -93,11 +93,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # `rustls-tls-native-roots` (native/proxy.rs) — without it, any
 # wss:// through a proxy becomes a hard "requires rustls-tls-native-roots".
 #
-# This does NOT give Android enterprise/internal CAs: nothing here can read the
-# Java KeyStore. That needs a platform verifier
-# (`rustls-platform-verifier`) plumbed through livekit-net, which calls
-# `connect_async` without a connector and so cannot accept one today — an
-# upstream change, not a local knob.
+# These roots only back LiveKit's built-in client, which this workspace replaces:
+# see `matrix_rtc_livekit::net`.
 livekit = { version = "0.15.0", features = [
     "rustls-tls-native-roots",
     "rustls-tls-webpki-roots",

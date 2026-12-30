@@ -17,13 +17,14 @@ use matrix_rtc_core::MatrixBackend;
 
 use matrix_rtc_livekit::{
     LiveKitMediaTransport, LiveKitTransportConnection, MediaKeyBridge, Msc4195KeyProviders,
-    identity_mapper, msc4195_media_key_bridge,
+    identity_mapper, msc4195_media_key_bridge, net::http_client,
 };
 
 /// What [`attach_livekit`] needs besides the call.
 #[derive(Clone, Debug)]
 pub struct LiveKitAttachOptions {
-    /// HTTP client for the token exchange; `None` builds a default one.
+    /// HTTP client for the token exchange; `None` uses
+    /// [`http_client`].
     pub http: Option<reqwest::Client>,
     /// `false` never subscribes to peers' media; see
     /// [`LiveKitMediaTransport::with_auto_subscribe`].
@@ -68,7 +69,7 @@ pub async fn attach_livekit<B: MatrixBackend + 'static>(
     let (own_user_id, own_device_id) = (backend.own_user_id(), backend.own_device_id());
     let flows = livekit_flows(call, backend.as_ref(), options.allow_livekit_get_token).await;
     let transport = Arc::new(
-        LiveKitMediaTransport::new(options.http.unwrap_or_default(), backend, providers)
+        LiveKitMediaTransport::new(options.http.unwrap_or_else(http_client), backend, providers)
             .with_auto_subscribe(options.auto_subscribe)
             .with_identity_mapper(mapper.clone())
             .with_livekit_flows(flows),
