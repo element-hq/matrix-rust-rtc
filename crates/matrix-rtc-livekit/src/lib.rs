@@ -71,6 +71,15 @@ pub mod android {
     pub fn initialize_android(vm: &jni::JavaVM) {
         livekit::webrtc::android::initialize_android(vm);
     }
+
+    /// Have certificates verified by `trust`, the AAR's `PlatformTrust`. Until
+    /// then every TLS connection is refused.
+    pub fn install_certificate_verifier(
+        env: &jni::JNIEnv<'_>,
+        trust: &jni::objects::JObject<'_>,
+    ) -> jni::errors::Result<()> {
+        crate::net::install_android_verifier(env, trust)
+    }
 }
 
 /// Obtain an SFU token through the flow the target's transport selects: an

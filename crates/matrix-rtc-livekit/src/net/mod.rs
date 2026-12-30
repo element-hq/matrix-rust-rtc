@@ -11,6 +11,8 @@
 //! signalling ([`ws`]) and an HTTP client for its validation requests
 //! ([`http`]). Media is not covered: libwebrtc verifies TURN/TLS itself.
 
+#[cfg(target_os = "android")]
+mod android;
 mod dial;
 mod http;
 mod tls;
@@ -18,6 +20,8 @@ mod ws;
 
 use std::sync::{Arc, Once};
 
+#[cfg(target_os = "android")]
+pub(crate) use android::install as install_android_verifier;
 pub use http::http_client;
 
 /// Registers our clients with `livekit-net`, once per process. The registry

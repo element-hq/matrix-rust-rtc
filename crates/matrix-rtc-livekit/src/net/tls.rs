@@ -5,7 +5,7 @@
 
 //! The TLS configuration of every connection this crate makes: certificates
 //! are verified by the platform, so user and enterprise CAs are trusted where
-//! the platform trusts them. Android is not covered: it has the bundled roots.
+//! the platform, or on Android the app's own configuration, trusts them.
 
 use std::sync::{Arc, OnceLock};
 
@@ -18,7 +18,8 @@ use rustls_platform_verifier::Verifier;
 /// The process-wide configuration, built on first use.
 ///
 /// Falls back to the bundled roots when the platform's verifier cannot be
-/// built, as on a Linux without a CA store, and on Android.
+/// built, as on a Linux without a CA store. Never on Android, where that would
+/// override what the app chose to trust.
 pub(super) fn client_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CONFIG.get_or_init(|| Arc::new(build())).clone()
@@ -74,8 +75,8 @@ fn platform_verifier(provider: Arc<CryptoProvider>) -> PlatformVerifier {
 }
 
 #[cfg(target_os = "android")]
-fn platform_verifier(_: Arc<CryptoProvider>) -> PlatformVerifier {
-    Err(rustls::Error::General("none on Android".to_owned()))
+fn platform_verifier(provider: Arc<CryptoProvider>) -> PlatformVerifier {
+    Ok(Arc::new(super::android::AndroidVerifier::new(provider)))
 }
 
 #[cfg(not(any(target_vendor = "apple", target_os = "android")))]

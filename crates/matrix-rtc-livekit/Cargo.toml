@@ -59,7 +59,7 @@ base64 = "0.22"
 jni = "0.21"
 
 # Not on Android, where it trusts every user CA whatever the app's
-# network_security_config says.
+# network_security_config says: `net::android` asks the AAR instead.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rustls-platform-verifier = "0.7"
 
