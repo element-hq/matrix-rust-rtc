@@ -19,7 +19,7 @@ use matrix_rtc_core::{ExposeSecret, OpenIdToken};
 pub use matrix_rtc_transport::livekit::token::SfuToken;
 use matrix_rtc_transport::livekit::token::{legacy_token_request, parse_sfu_token};
 
-use crate::Error;
+use crate::{Error, net::http::read_body};
 
 /// Exchange an OpenID token for a LiveKit SFU JWT via the legacy JWT service's
 /// `/sfu/get` endpoint, for every transport naming a `livekit_service_url`.
@@ -57,8 +57,11 @@ async fn post_for_token(
         .inspect_err(|error| log::warn!("SFU token request to {endpoint} failed: {error:?}"))?;
 
     let status = response.status().as_u16();
-    let body = response.text().await?;
-    let token = parse_sfu_token(status, &body).inspect_err(|error| {
+    let Some(body) = read_body(response).await? else {
+        log::warn!("SFU token request to {endpoint} failed: the answer is too long");
+        return Err(Error::ResponseTooLarge);
+    };
+    let token = parse_sfu_token(status, &String::from_utf8_lossy(&body)).inspect_err(|error| {
         log::warn!("SFU token request to {endpoint} failed: {error}");
     })?;
     // Never the JWT itself.
@@ -68,4 +71,19 @@ async fn post_for_token(
         token.jwt.expose_secret().len(),
     );
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::http::{http_client, tests::serve_body};
+
+    #[tokio::test]
+    async fn an_answer_without_end_is_given_up_on() {
+        let url = serve_body(None).await;
+        let error = post_for_token(&http_client(), &url, &serde_json::json!({}), "room")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::ResponseTooLarge), "{error}");
+    }
 }

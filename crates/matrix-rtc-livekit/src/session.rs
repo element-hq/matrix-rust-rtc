@@ -49,6 +49,7 @@ impl LiveKitSession {
         token: &SfuToken,
         options: RoomOptions,
     ) -> Result<LiveKitConnection, Error> {
+        crate::net::install();
         let (room, events) = Room::connect(&token.url, token.jwt.expose_secret(), options).await?;
         Ok(LiveKitConnection {
             session: LiveKitSession { room },

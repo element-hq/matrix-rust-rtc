@@ -18,7 +18,8 @@
 //! - connecting to the SFU with per-participant GCM frame E2EE ([`session`],
 //!   [`connect_e2ee`]);
 //! - bridging `matrix-rtc-core`'s media keys into LiveKit frame encryption
-//!   ([`keys`]).
+//!   ([`keys`]);
+//! - verifying the TLS of both with the platform's trust store ([`net`]).
 //!
 //! It implements `matrix-rtc-transport`'s contract
 //! ([`LiveKitMediaTransport`]) and knows no call: the call's roster, attaching
@@ -39,6 +40,7 @@ pub mod keys;
 // (the recording-bot use case); the synthetic-tone generator and frequency
 // detector inside are test utilities gated on `cfg(test)`/the `testing` feature.
 pub mod media;
+pub mod net;
 pub mod session;
 pub mod token;
 pub mod transport_impl;
@@ -68,6 +70,15 @@ pub mod android {
     /// connection is created — typically from `JNI_OnLoad`.
     pub fn initialize_android(vm: &jni::JavaVM) {
         livekit::webrtc::android::initialize_android(vm);
+    }
+
+    /// Have certificates verified by `trust`, the AAR's `PlatformTrust`. Until
+    /// then every TLS connection is refused.
+    pub fn install_certificate_verifier(
+        env: &jni::JNIEnv<'_>,
+        trust: &jni::objects::JObject<'_>,
+    ) -> jni::errors::Result<()> {
+        crate::net::install_android_verifier(env, trust)
     }
 }
 
@@ -208,6 +219,10 @@ pub enum Error {
     /// A transport-level HTTP error while talking to the authorisation service.
     #[error("HTTP error talking to the LiveKit authorisation service: {0}")]
     Http(#[from] reqwest::Error),
+
+    /// The authorisation service's answer is longer than any token.
+    #[error("the LiveKit authorisation service's answer is too long")]
+    ResponseTooLarge,
 
     /// The authorisation service rejected the request or answered with a body
     /// that does not decode.

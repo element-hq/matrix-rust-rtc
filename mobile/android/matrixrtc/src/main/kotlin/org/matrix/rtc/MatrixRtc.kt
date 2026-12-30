@@ -63,6 +63,7 @@ object MatrixRtc {
             if (loaded) return
             pinCallbackThreads()
             System.loadLibrary("matrix_rtc_ffi")
+            PlatformTrust.install()
             loaded = true
         }
     }
