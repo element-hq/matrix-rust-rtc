@@ -14,7 +14,7 @@
 #[cfg(target_os = "android")]
 mod android;
 mod dial;
-mod http;
+pub(crate) mod http;
 mod tls;
 mod ws;
 

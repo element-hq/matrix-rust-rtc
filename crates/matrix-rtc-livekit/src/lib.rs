@@ -220,6 +220,10 @@ pub enum Error {
     #[error("HTTP error talking to the LiveKit authorisation service: {0}")]
     Http(#[from] reqwest::Error),
 
+    /// The authorisation service's answer is longer than any token.
+    #[error("the LiveKit authorisation service's answer is too long")]
+    ResponseTooLarge,
+
     /// The authorisation service rejected the request or answered with a body
     /// that does not decode.
     #[error(transparent)]
