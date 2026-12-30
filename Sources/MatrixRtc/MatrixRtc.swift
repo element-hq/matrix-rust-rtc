@@ -4209,6 +4209,18 @@ public protocol RtcClientProtocol: AnyObject, Sendable {
     func mscSupport(serverFeatures: [String]) async throws  -> FfiMscSupport
     
     /**
+     * Opens a room without waiting for its state: the library subscribes to
+     * what the room needs in the given mode and returns at once. Await
+     * [`RtcRoom::wait_until_seeded`] before joining or reading the room.
+     *
+     * The open is the caller's to give up on: [`RtcRoom::shutdown`] ends it
+     * whether or not it has seeded, frees the room for the next open, and
+     * fails a pending `wait_until_seeded`. Opening a room that already has a live room
+     * object is an error.
+     */
+    func openRoom(roomId: String, options: FfiRoomOptions) async throws  -> RtcRoom
+    
+    /**
      * Reports the host's Matrix client offline, or online once a request to
      * the homeserver has succeeded since it was offline — never on sync merely
      * starting (034 R11). Online retries every pending send at once. Optional:
@@ -4224,6 +4236,11 @@ public protocol RtcClientProtocol: AnyObject, Sendable {
      * Opening a room that already has a live room object is an error.
      * Cancelling the call leaves nothing behind. Dropping the returned room
      * ends its subscriptions without leaving; `shutdown` leaves first.
+     *
+     * Only where the bindings cancel a dropped future, as Kotlin's do. Swift's
+     * never free a future before Rust completes it, so an open that never
+     * seeds would hold the room for the life of the process: there, use
+     * [`Self::open_room`], which hands the room back to be shut down.
      */
     func room(roomId: String, options: FfiRoomOptions) async throws  -> RtcRoom
     
@@ -4328,6 +4345,33 @@ open func mscSupport(serverFeatures: [String])async throws  -> FfiMscSupport  {
 }
     
     /**
+     * Opens a room without waiting for its state: the library subscribes to
+     * what the room needs in the given mode and returns at once. Await
+     * [`RtcRoom::wait_until_seeded`] before joining or reading the room.
+     *
+     * The open is the caller's to give up on: [`RtcRoom::shutdown`] ends it
+     * whether or not it has seeded, frees the room for the next open, and
+     * fails a pending `wait_until_seeded`. Opening a room that already has a live room
+     * object is an error.
+     */
+open func openRoom(roomId: String, options: FfiRoomOptions)async throws  -> RtcRoom  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_matrix_rtc_ffi_fn_method_rtcclient_open_room(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(roomId),FfiConverterTypeFfiRoomOptions_lower(options)
+                )
+            },
+            pollFunc: ffi_matrix_rtc_ffi_rust_future_poll_pointer,
+            completeFunc: ffi_matrix_rtc_ffi_rust_future_complete_pointer,
+            freeFunc: ffi_matrix_rtc_ffi_rust_future_free_pointer,
+            liftFunc: FfiConverterTypeRtcRoom_lift,
+            errorHandler: FfiConverterTypeMatrixRtcFfiError_lift
+        )
+}
+    
+    /**
      * Reports the host's Matrix client offline, or online once a request to
      * the homeserver has succeeded since it was offline — never on sync merely
      * starting (034 R11). Online retries every pending send at once. Optional:
@@ -4348,6 +4392,11 @@ open func reportConnectivity(online: Bool)  {try! rustCall() {
      * Opening a room that already has a live room object is an error.
      * Cancelling the call leaves nothing behind. Dropping the returned room
      * ends its subscriptions without leaving; `shutdown` leaves first.
+     *
+     * Only where the bindings cancel a dropped future, as Kotlin's do. Swift's
+     * never free a future before Rust completes it, so an open that never
+     * seeds would hold the room for the life of the process: there, use
+     * [`Self::open_room`], which hands the room back to be shut down.
      */
 open func room(roomId: String, options: FfiRoomOptions)async throws  -> RtcRoom  {
     return
@@ -4711,7 +4760,8 @@ public protocol RtcRoomProtocol: AnyObject, Sendable {
     /**
      * Leaves every slot joined through this room, then ends its
      * subscriptions. Every call of the room is over afterwards; a second
-     * shutdown is a no-op.
+     * shutdown is a no-op. A room still seeding is given up: its
+     * `wait_until_seeded` fails and the room can be opened again.
      *
      * (Named `shutdown` rather than `close`: uniffi already gives every
      * object a `close()` — Kotlin's `AutoCloseable` — that frees it, which
@@ -4727,6 +4777,14 @@ public protocol RtcRoomProtocol: AnyObject, Sendable {
      * the state it attached to.
      */
     func subscribeMembershipSnapshots(slotId: String) async throws  -> MembershipSnapshotSubscription
+    
+    /**
+     * Resolves once the room's current state is applied, so a `join_call`
+     * issued afterwards sees it. Has no deadline: the room waits on every
+     * subject the host's backend was asked for, and its log names any still
+     * missing. Fails if the room is shut down first.
+     */
+    func waitUntilSeeded() async throws 
     
 }
 /**
@@ -4951,7 +5009,8 @@ open func roomId() -> String  {
     /**
      * Leaves every slot joined through this room, then ends its
      * subscriptions. Every call of the room is over afterwards; a second
-     * shutdown is a no-op.
+     * shutdown is a no-op. A room still seeding is given up: its
+     * `wait_until_seeded` fails and the room can be opened again.
      *
      * (Named `shutdown` rather than `close`: uniffi already gives every
      * object a `close()` — Kotlin's `AutoCloseable` — that frees it, which
@@ -4995,6 +5054,29 @@ open func subscribeMembershipSnapshots(slotId: String)async throws  -> Membershi
             completeFunc: ffi_matrix_rtc_ffi_rust_future_complete_pointer,
             freeFunc: ffi_matrix_rtc_ffi_rust_future_free_pointer,
             liftFunc: FfiConverterTypeMembershipSnapshotSubscription_lift,
+            errorHandler: FfiConverterTypeMatrixRtcFfiError_lift
+        )
+}
+    
+    /**
+     * Resolves once the room's current state is applied, so a `join_call`
+     * issued afterwards sees it. Has no deadline: the room waits on every
+     * subject the host's backend was asked for, and its log names any still
+     * missing. Fails if the room is shut down first.
+     */
+open func waitUntilSeeded()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_matrix_rtc_ffi_fn_method_rtcroom_wait_until_seeded(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_matrix_rtc_ffi_rust_future_poll_void,
+            completeFunc: ffi_matrix_rtc_ffi_rust_future_complete_void,
+            freeFunc: ffi_matrix_rtc_ffi_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeMatrixRtcFfiError_lift
         )
 }
@@ -11550,11 +11632,16 @@ public enum FfiConnectionState {
     case connecting
     /**
      * Being re-established after a loss, for as long as that takes; never
-     * given up while a member publishes there.
+     * given up while a member publishes there, unless the SFU closed it
+     * because another connection joined under its identity (see
+     * `Unreachable`).
      */
     case reconnecting
     /**
-     * No transport can serve what the member advertises.
+     * No transport can serve what the member advertises, or the SFU closed
+     * the connection carrying them because another one joined under its
+     * identity, which is not reconnected for the rest of the call (067
+     * R19). The second case can follow `Connected`.
      */
     case unreachable
 }
@@ -15669,10 +15756,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_matrix_rtc_ffi_checksum_method_rtcclient_msc_support() != 54790) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_matrix_rtc_ffi_checksum_method_rtcclient_open_room() != 5310) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_matrix_rtc_ffi_checksum_method_rtcclient_report_connectivity() != 62959) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_matrix_rtc_ffi_checksum_method_rtcclient_room() != 42080) {
+    if (uniffi_matrix_rtc_ffi_checksum_method_rtcclient_room() != 10860) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_matrix_rtc_ffi_checksum_method_rtcclient_signalling_health() != 17394) {
@@ -15705,10 +15795,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_matrix_rtc_ffi_checksum_method_rtcroom_room_id() != 19162) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_matrix_rtc_ffi_checksum_method_rtcroom_shutdown() != 34775) {
+    if (uniffi_matrix_rtc_ffi_checksum_method_rtcroom_shutdown() != 38143) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_matrix_rtc_ffi_checksum_method_rtcroom_subscribe_membership_snapshots() != 48816) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_matrix_rtc_ffi_checksum_method_rtcroom_wait_until_seeded() != 32007) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_matrix_rtc_ffi_checksum_method_signallinghealthsubscription_next() != 62731) {

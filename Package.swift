@@ -17,8 +17,8 @@ import PackageDescription
 // otherwise dead-stripped from the static archive). See mobile/PACKAGING.md.
 //
 // For a local build, copy mobile/ios/Debug-Package.swift over this file.
-let version = "0.6.1"
-let checksum = "aea455cc1b760526bf9b44dbf2c610303f425e436da26c14475938d8bebb09a4"
+let version = "0.7.0-rc.1"
+let checksum = "a66afba922a1a5632c117f3127206f9e8e414ed150cd5f34e5f13a9d92187f50"
 let url = "https://github.com/element-hq/matrix-rust-rtc/releases/download/v\(version)/MatrixRtcFFI.xcframework.zip"
 
 // What the statically linked libwebrtc inside MatrixRtcFFI.xcframework needs
