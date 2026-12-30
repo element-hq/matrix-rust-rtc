@@ -19,7 +19,7 @@
 //!   [`connect_e2ee`]);
 //! - bridging `matrix-rtc-core`'s media keys into LiveKit frame encryption
 //!   ([`keys`]);
-//! - the network clients and TLS configuration of both ([`net`]).
+//! - verifying the TLS of both with the platform's trust store ([`net`]).
 //!
 //! It implements `matrix-rtc-transport`'s contract
 //! ([`LiveKitMediaTransport`]) and knows no call: the call's roster, attaching

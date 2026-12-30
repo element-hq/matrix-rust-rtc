@@ -4,7 +4,7 @@
 // Please see LICENSE in the repository root for full details.
 
 //! The network clients LiveKit and the token exchange use, so that every TLS
-//! connection we make has one configuration, ours ([`tls`]).
+//! connection we make is verified by the platform's trust store ([`tls`]).
 //!
 //! LiveKit's built-in clients cannot be given a certificate verifier, so ours
 //! are registered with `livekit-net` in their place: a WebSocket for the SFU's

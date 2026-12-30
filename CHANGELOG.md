@@ -27,6 +27,7 @@ log only.
 ### Fixed
 
 - A member who mutes before their membership reaches us, or while it has lapsed, is shown muted once it is there.
+- The SFU and token connections verify certificates as the platform does on iOS and desktop, so a private CA installed on the device works (#73).
 - A speaker who stops talking keeps a place ahead of members who spoke less recently, within their video or no-video band, instead of dropping back to where they were before speaking (#96).
 - Remote tracks are subscribed again after LiveKit does a full reconnect, instead of the call showing as connected but staying silent (#101).
 - Two foci whose tokens are for the same SFU room and identity (two JWT services in front of one SFU) are one connection instead of two that evict each other; `MediaTransport::connect` is replaced by `prepare` plus `TransportConnection::resolve`, `ConnectionEvent::Closed` carries a `CloseReason`, and a member on a connection the SFU closed for a duplicate identity reads `Unreachable`.

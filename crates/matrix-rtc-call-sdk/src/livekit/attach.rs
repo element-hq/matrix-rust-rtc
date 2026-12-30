@@ -23,8 +23,8 @@ use matrix_rtc_livekit::{
 /// What [`attach_livekit`] needs besides the call.
 #[derive(Clone, Debug)]
 pub struct LiveKitAttachOptions {
-    /// HTTP client for the token exchange; `None` uses
-    /// [`http_client`].
+    /// HTTP client for the token exchange; `None` builds one that
+    /// verifies certificates with the platform's trust store.
     pub http: Option<reqwest::Client>,
     /// `false` never subscribes to peers' media; see
     /// [`LiveKitMediaTransport::with_auto_subscribe`].

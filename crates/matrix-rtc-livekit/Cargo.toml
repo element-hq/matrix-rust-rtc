@@ -58,6 +58,11 @@ base64 = "0.22"
 # the jni version libwebrtc itself uses.
 jni = "0.21"
 
+# Not on Android, where it trusts every user CA whatever the app's
+# network_security_config says.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rustls-platform-verifier = "0.7"
+
 [features]
 # Exposes the test-only parts of the `media` module (tone generator, Goertzel
 # frequency detector) for `matrix-rtc-call-sdk`'s examples and integration
