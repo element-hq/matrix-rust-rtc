@@ -116,7 +116,8 @@ services:
     ports:
       # 8448 stays internal: only lk-jwt's federation OpenID lookup uses it,
       # and it reaches nginx through the compose network alias.
-      - "443:443"
+      # CI narrows the host side to 127.0.0.1:443 (see interop-element-call.yml).
+      - "${NGINX_HTTPS_PORT:-443}:443"
     depends_on:
       init-certs:
         condition: service_completed_successfully
